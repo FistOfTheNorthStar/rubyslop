@@ -5,7 +5,7 @@ module Rubyslop
     class << self
       attr_reader :id, :severity, :summary, :supersedes
 
-      # IMPORTANT: supersedes: rule ids whose offenses on the same lines this rule's offenses replace.
+      # keep: supersedes: rule ids whose offenses on the same lines this rule's offenses replace.
       def meta(id:, severity:, summary:, supersedes: [])
         @id = id
         @severity = severity

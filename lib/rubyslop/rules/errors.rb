@@ -56,7 +56,7 @@ module Rubyslop
         case node
         when Prism::NilNode, Prism::FalseNode, Prism::TrueNode, Prism::SymbolNode, Prism::IntegerNode
           true
-        when Prism::StringNode # IMPORTANT: "" hides the failure; "(unavailable)" is a deliberate fallback
+        when Prism::StringNode # keep: "" hides the failure; "(unavailable)" is a deliberate fallback
           node.unescaped.empty?
         when Prism::ArrayNode, Prism::HashNode
           node.elements.empty?

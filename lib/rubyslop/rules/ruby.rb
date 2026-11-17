@@ -33,7 +33,7 @@ module Rubyslop
         when Prism::StringNode, Prism::InterpolatedStringNode, Prism::ArrayNode, Prism::HashNode,
              Prism::IntegerNode, Prism::SymbolNode then "a literal"
         when Prism::CallNode
-          # IMPORTANT: A bare `order` is probably an association; `x.order(:id)` is the query method.
+          # keep: A bare `order` is probably an association; `x.order(:id)` is the query method.
           explicit = receiver.receiver || receiver.arguments
           if explicit && !receiver.safe_navigation? && NEVER_NIL.include?(receiver.name)
             "the result of `#{receiver.name}`, which never returns nil"

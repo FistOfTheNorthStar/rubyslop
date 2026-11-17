@@ -124,10 +124,10 @@ module Rubyslop
 
     class Unmarked < Rule
       meta id: "Comments/Unmarked", severity: :warning,
-           summary: "Comment is neither marked important nor a machine instruction",
+           summary: "Comment is neither marked `# keep:` nor a machine instruction",
            supersedes: %w[Comments/NarratingComment Comments/AiVoice]
 
-      DEFAULT_MARKERS = ["IMPORTANT:"].freeze
+      DEFAULT_MARKERS = ["keep:"].freeze
       MACHINE = [
         /\A#!/,
         /\A#\s*-\*-.*-\*-\s*\z/,
@@ -184,7 +184,7 @@ module Rubyslop
         comments.slice_when { |previous, current| current.location.start_line != last_line(previous) + 1 }.to_a
       end
 
-      # IMPORTANT: A marker keeps its line and the rest of the block below it, so a marked paragraph survives whole.
+      # keep: A marker keeps its line and the rest of the block below it, so a marked paragraph survives whole.
       def block_offenses(file, block)
         return [] if options["keep_yard"] && block.any? { |comment| comment.slice.match?(YARD_TAG) }
 
@@ -249,7 +249,7 @@ module Rubyslop
         /[\u{1F300}-\u{1FAFF}\u{2705}\u{274C}\u{2728}\u{26A0}\u{2714}\u{2716}]/ => "emoji in a code comment"
       }.freeze
 
-      # IMPORTANT: Step/AAA labels are narration inside a method, but fine as docs on a `def` in a multi-step flow.
+      # keep: Step/AAA labels are narration inside a method, but fine as docs on a `def` in a multi-step flow.
       BODY_ONLY = /\A(?:arrange|act|assert|step)\b/i
       DEFINITION = /\A(def|class|module|private|protected|public|attr_\w+|scope|has_\w+|belongs_to)\b/
 
@@ -261,7 +261,7 @@ module Rubyslop
             body = text(comment)
             next if documents_definition && body.match?(BODY_ONLY)
 
-            # IMPORTANT: Patterns anchored at \A only make sense where a sentence starts, not on wrapped lines.
+            # keep: Patterns anchored at \A only make sense where a sentence starts, not on wrapped lines.
             _, reason = PATTERNS.find do |pattern, _|
               (position.zero? || !pattern.source.start_with?("\\A")) && body.match?(pattern)
             end
