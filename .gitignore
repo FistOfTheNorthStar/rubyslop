@@ -1,0 +1,15 @@
+/.bundle/
+/vendor/bundle/
+/pkg/
+*.gem
+/coverage/
+.DS_Store
+
+/sandbox/config/master.key
+/sandbox/log/*
+!/sandbox/log/.keep
+/sandbox/tmp/*
+!/sandbox/tmp/.keep
+/sandbox/storage/*
+!/sandbox/storage/.keep
+/sandbox/.bundle/

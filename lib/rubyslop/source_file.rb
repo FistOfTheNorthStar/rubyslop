@@ -1,0 +1,60 @@
+# frozen_string_literal: true
+
+module Rubyslop
+  class SourceFile
+    DISABLE_PATTERN = %r{rubyslop:disable(?<next>-next-line)?\s+(?<rules>[\w/, ]+)}
+
+    attr_reader :path, :relative_path, :source
+
+    def initialize(path, root: nil, source: nil)
+      @path = path
+      @relative_path = root ? path.delete_prefix("#{root.chomp('/')}/") : path
+      @source = source || File.read(path)
+    end
+
+    def result = @result ||= Prism.parse(source, filepath: path)
+    def ast = result.value
+    def comments = result.comments
+    def parse_errors = result.errors
+    def lines = @lines ||= source.lines
+
+    # IMPORTANT: Byte offset where 1-based line `number` starts (source size past the last line).
+    def line_offset(number)
+      @line_offsets ||= lines.each_with_object([0]) { |line, offsets| offsets << (offsets.last + line.bytesize) }
+      @line_offsets.fetch(number - 1, source.bytesize)
+    end
+
+    def blank_line?(number)
+      number >= 1 && number <= lines.size && lines[number - 1].strip.empty?
+    end
+
+    def code_lines
+      lines.count { |line| !line.strip.empty? && !line.lstrip.start_with?("#") }
+    end
+
+    def spec? = relative_path.match?(%r{(\A|/)spec/.+_spec\.rb\z})
+    def test_code? = relative_path.match?(%r{(\A|/)(spec|test)/})
+    def controller? = relative_path.match?(%r{(\A|/)app/controllers/})
+    def service? = relative_path.match?(%r{(\A|/)app/services/})
+
+    def spec_type
+      dir = relative_path[%r{(?:\A|/)spec/([^/]+)/}, 1]
+      dir&.delete_suffix("s")&.to_sym
+    end
+
+    def disabled?(rule_id, line)
+      ids = disables[line]
+      !ids.nil? && (ids.include?("all") || ids.include?(rule_id))
+    end
+
+    private
+
+    def disables
+      @disables ||= comments.each_with_object({}) do |comment, map|
+        match = DISABLE_PATTERN.match(comment.slice) or next
+        line = comment.location.start_line + (match[:next] ? 1 : 0)
+        (map[line] ||= []).concat(match[:rules].split(/[,\s]+/).reject(&:empty?))
+      end
+    end
+  end
+end

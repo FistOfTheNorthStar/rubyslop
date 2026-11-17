@@ -1,0 +1,169 @@
+# frozen_string_literal: true
+
+module Rubyslop
+  class Index
+    VISIBILITY_CALLS = %i[private protected public].freeze
+    ATTR_CALLS = %i[attr_reader attr_writer attr_accessor].freeze
+    MIXIN_CALLS = %i[include extend prepend].freeze
+
+    def initialize
+      @classes = {}
+      @by_short_name = Hash.new { |hash, key| hash[key] = [] }
+      @inherited = Set.new
+      @mixed_in = Set.new
+      @spec_helpers = {}
+    end
+
+    def expectation_helpers
+      @expectation_helpers ||= begin
+        found = @spec_helpers.select { |_, (direct, _)| direct }.keys.to_set
+        loop do
+          added = @spec_helpers.keys.select { |name| !found.include?(name) && @spec_helpers[name][1].intersect?(found) }
+          break found if added.empty?
+
+          found.merge(added)
+        end
+      end
+    end
+
+    def add(file)
+      if file.test_code?
+        index_expectation_helpers(file.ast)
+        scan_mixins(file.ast)
+      else
+        scan(file.ast, [])
+      end
+    end
+
+    def resolve(name)
+      return nil if name.nil?
+
+      name = name.delete_prefix("::")
+      return name if @classes.key?(name)
+
+      @by_short_name[name.split("::").last].find { |full| full.end_with?("::#{name}") }
+    end
+
+    def project_constant?(name) = !resolve(name).nil?
+
+    def private_method?(owner, method_name)
+      full = resolve(owner)
+      return @classes[full][method_name] == :private if full && @classes[full].key?(method_name)
+
+      visibilities = visibilities_of(method_name)
+      !visibilities.empty? && visibilities.all?(:private)
+    end
+
+    def extended?(name)
+      short = name.split("::").last
+      @inherited.include?(short) || @mixed_in.include?(short)
+    end
+
+    private
+
+    def visibilities_of(method_name)
+      @classes.each_value.filter_map { |methods| methods[method_name] }
+    end
+
+    def define(owner, method_name, visibility)
+      @classes[owner][method_name] = visibility
+    end
+
+    def scan(node, namespace)
+      case node
+      when Prism::ClassNode, Prism::ModuleNode
+        scan_namespace(node, namespace)
+      when nil
+        nil
+      else
+        node.compact_child_nodes.each { |child| scan(child, namespace) }
+      end
+    end
+
+    def scan_namespace(node, namespace)
+      local = AST.const_name(node.constant_path) or return
+      full = [*namespace, local].join("::")
+      unless @classes.key?(full)
+        @classes[full] = {}
+        @by_short_name[full.split("::").last] << full
+      end
+      if node.is_a?(Prism::ClassNode) && (superclass = AST.const_name(node.superclass))
+        @inherited << superclass.split("::").last
+      end
+      scan_body(node.body, full)
+    end
+
+    def scan_body(body, owner)
+      visibility = :public
+      AST.statements(body).each do |statement|
+        case statement
+        when Prism::DefNode
+          define(owner, statement.name, statement.receiver ? :public : visibility)
+        when Prism::SingletonClassNode
+          scan_body(statement.body, owner)
+        when Prism::ClassNode, Prism::ModuleNode
+          scan(statement, owner.split("::"))
+        when Prism::CallNode
+          visibility = scan_call(statement, owner, visibility)
+        else
+          scan(statement, owner.split("::"))
+        end
+      end
+    end
+
+    def scan_call(call, owner, visibility)
+      if call.receiver.nil? && VISIBILITY_CALLS.include?(call.name)
+        arguments = AST.args(call)
+        return call.name if arguments.empty?
+
+        arguments.each { |argument| apply_visibility(argument, owner, call.name) }
+      elsif call.receiver.nil? && ATTR_CALLS.include?(call.name)
+        define_attrs(call, owner, visibility)
+      elsif call.receiver.nil? && MIXIN_CALLS.include?(call.name)
+        AST.args(call).each { |arg| (name = AST.const_name(arg)) && @mixed_in << name.split("::").last }
+      else
+        scan(call, owner.split("::"))
+      end
+      visibility
+    end
+
+    def apply_visibility(argument, owner, visibility)
+      case argument
+      when Prism::DefNode then define(owner, argument.name, visibility)
+      when Prism::CallNode then define_attrs(argument, owner, visibility) if ATTR_CALLS.include?(argument.name)
+      else (name = AST.symbol_value(argument)) && define(owner, name, visibility)
+      end
+    end
+
+    def define_attrs(call, owner, visibility)
+      AST.args(call).each do |argument|
+        name = AST.symbol_value(argument) or next
+        define(owner, name, visibility) unless call.name == :attr_writer
+        define(owner, :"#{name}=", visibility) unless call.name == :attr_reader
+      end
+    end
+
+    def scan_mixins(ast)
+      AST.each_call(ast) do |call|
+        next unless call.receiver.nil? && MIXIN_CALLS.include?(call.name)
+
+        AST.args(call).each { |arg| (name = AST.const_name(arg)) && @mixed_in << name.split("::").last }
+      end
+    end
+
+    def index_expectation_helpers(ast)
+      AST.walk(ast) do |node, _|
+        next unless node.is_a?(Prism::DefNode)
+
+        direct = false
+        calls = Set.new
+        AST.each_call(node) do |call|
+          direct ||= RSpecDSL.builtin_expectation?(call)
+          calls << call.name if call.receiver.nil?
+        end
+        previous_direct, previous_calls = @spec_helpers[node.name]
+        @spec_helpers[node.name] = [direct || previous_direct, calls.merge(previous_calls || [])]
+      end
+    end
+  end
+end
