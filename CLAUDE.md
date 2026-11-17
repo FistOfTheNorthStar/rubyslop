@@ -24,3 +24,7 @@ export PATH=~/.rvm/rubies/ruby-3.4.12/bin:~/.rvm/gems/ruby-3.4.12/bin:$PATH GEM_
 - A correctable rule passes `correction: Correction.new(start_offset:, end_offset:, replacement:)`
   (byte offsets) to `offense`; `--fix` applies them.
 - `sandbox/` is a Rails 8.1 app for trying rules; it is excluded when scanning this repo.
+- `corpus/*.patch` are agent-written features for `sandbox/` (see corpus/README.md); apply them to a copy and
+  re-run rules there to check both false positives and misses.
+- Never commit anything derived from `../admin` code beyond the measurement notes in README.md: this repo is
+  on GitHub.

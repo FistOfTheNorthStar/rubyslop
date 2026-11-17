@@ -19,6 +19,18 @@ module Rubyslop
       @rails_version = version ? Gem::Version.new(version) : nil
     end
 
+    def routes
+      @routes ||= begin
+        application = index.config_file("config/application.rb")
+        api_only = application && application.source.match?(/^\s*config\.api_only\s*=\s*true/)
+        Routes.new(index.config_files.select { |file| file.relative_path.match?(%r{config/routes(\.rb|/)}) }, api_only:)
+      end
+    end
+
+    def template?(controller, action)
+      Dir.glob(File.join(root, "app/views", controller, "#{action}.*")).any?
+    end
+
     def rails_at_least?(version)
       !rails_version.nil? && rails_version >= Gem::Version.new(version)
     end

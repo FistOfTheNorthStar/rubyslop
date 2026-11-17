@@ -21,12 +21,14 @@ module Rubyslop
         root = targets.first
         targets = []
       end
-      targets += changed_files(root, options[:changed]) if options[:changed]
-      return report_nothing_changed if options[:changed] && targets.empty?
+      changed = changed_lines(root, options[:changed]) if options[:changed]
+      targets += changed.keys if changed
+      return report_nothing_changed if changed && targets.empty?
 
       config = Config.load(File.expand_path(root))
       formatter = Formatters.for(options[:format])
       result = Runner.new(root:, targets:, only: options[:only], config:).run
+      result = only_changed_lines(result, changed) if changed && !options[:all_lines]
       result = fix(result) if options[:fix]
       formatter.render(result, @out)
       result.errors.each { |message| @err.puts "rubyslop: #{message}" }
@@ -43,11 +45,13 @@ module Rubyslop
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: rubyslop [options] [PROJECT_DIR | PATH ...]"
         opts.on("-r", "--root DIR", "Project root (default: current directory)") { |dir| options[:root] = dir }
-        opts.on("-f", "--format FORMAT", "text (default), summary, json") { |format| options[:format] = format }
+        opts.on("-f", "--format FORMAT", "text (default), summary, json, sarif, codeclimate") { |format| options[:format] = format }
         opts.on("--only RULES", Array, "Rule ids or groups, e.g. Spec,Errors/SwallowedException") { |list| options[:only] = list }
-        opts.on("--changed [REF]", "Only files changed against REF (default HEAD), plus untracked files") do |ref|
+        opts.on("--changed [REF]", "Only lines changed since the merge base with REF (default HEAD), " \
+                                   "plus untracked files") do |ref|
           options[:changed] = ref || "HEAD"
         end
+        opts.on("--all-lines", "With --changed, report every offense in the changed files") { options[:all_lines] = true }
         opts.on("--fail-level LEVEL", "error (default), warning, info, none") { |level| options[:fail_level] = level.to_sym }
         opts.on("-a", "--fix", "Apply corrections (e.g. delete unmarked comments) in place") { options[:fix] = true }
         opts.on("--list-rules", "List rules and exit") do
@@ -69,12 +73,42 @@ module Rubyslop
       end
     end
 
-    def changed_files(root, ref)
-      diff, status = Open3.capture2("git", "-C", root, "diff", "--name-only", "--diff-filter=d", ref)
-      raise Error, "git diff against #{ref} failed" unless status.success?
+    # IMPORTANT: Diffing from the merge base keeps commits that landed on REF after branching out of the report.
+    def changed_lines(root, ref)
+      diff, status = Open3.capture2("git", "-C", root, "diff", "-U0", "--no-color", "--no-ext-diff",
+                                    "--relative", "--diff-filter=d", "--merge-base", ref)
+      raise Error, "git diff against the merge base with #{ref} failed" unless status.success?
 
+      changed = parse_hunks(diff)
       untracked, = Open3.capture2("git", "-C", root, "ls-files", "--others", "--exclude-standard")
-      (diff.lines + untracked.lines).map(&:strip).select { |path| path.end_with?(".rb") }.uniq
+      untracked.lines.map(&:strip).each { |path| changed[path] = nil }
+      changed.select { |path, _| ruby_path?(path) }
+    end
+
+    def parse_hunks(diff)
+      changed = {}
+      path = nil
+      diff.each_line do |line|
+        if line.start_with?("+++ ")
+          path = line.start_with?("+++ b/") ? line[6..].chomp : nil
+          changed[path] ||= Set.new if path
+        elsif path && (hunk = line.match(/\A@@ -\S+ \+(\d+)(?:,(\d+))? @@/))
+          start = hunk[1].to_i
+          changed[path].merge(start...(start + (hunk[2] || 1).to_i))
+        end
+      end
+      changed
+    end
+
+    def ruby_path?(path)
+      path.end_with?(".rb", ".rake", ".gemspec") || %w[Gemfile gems.rb].include?(File.basename(path))
+    end
+
+    def only_changed_lines(result, changed)
+      result.with(offenses: result.offenses.select do |offense|
+        lines = changed[offense.path]
+        !changed.key?(offense.path) || lines.nil? || (offense.line..offense.end_line).any? { |line| lines.include?(line) }
+      end)
     end
 
     def report_nothing_changed

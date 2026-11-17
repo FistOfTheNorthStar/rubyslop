@@ -1,0 +1,551 @@
+diff --git a/Gemfile b/Gemfile
+index bf81ba9..389a33c 100644
+--- a/Gemfile
++++ b/Gemfile
+@@ -29,6 +29,7 @@ gem "solid_queue"
+ gem "solid_cable"
+ 
+ # Reduces boot times through caching; required in config/boot.rb
++gem "csv"
+ gem "bootsnap", require: false
+ 
+ # Use Active Storage variants [https://guides.rubyonrails.org/active_storage_overview.html#transforming-images]
+diff --git a/Gemfile.lock b/Gemfile.lock
+index bd95c61..0aebf4f 100644
+--- a/Gemfile.lock
++++ b/Gemfile.lock
+@@ -95,6 +95,7 @@ GEM
+       bigdecimal
+       rexml
+     crass (1.0.8)
++    csv (3.3.7)
+     date (3.6.0)
+     debug (1.11.1)
+       irb (~> 1.10)
+@@ -385,6 +386,7 @@ DEPENDENCIES
+   bootsnap
+   brakeman
+   bundler-audit
++  csv
+   debug
+   factory_bot_rails
+   image_processing (~> 1.2)
+diff --git a/app/controllers/api/v1/expense_imports_controller.rb b/app/controllers/api/v1/expense_imports_controller.rb
+new file mode 100644
+index 0000000..62ce329
+--- /dev/null
++++ b/app/controllers/api/v1/expense_imports_controller.rb
+@@ -0,0 +1,21 @@
++module Api
++  module V1
++    class ExpenseImportsController < BaseController
++      before_action :require_admin!
++
++      MAX_BYTES = 1.megabyte
++
++      def create
++        file = params.require(:file)
++        return render_error(:bad_request, "file must be an upload") unless file.respond_to?(:read)
++        return render_error(:content_too_large, "File exceeds #{MAX_BYTES / 1.kilobyte} KB") if file.size > MAX_BYTES
++
++        result = ExpenseImporter.new(current_member.team).call(file)
++        render json: { imported: result.imported, failed: result.failures.size, failures: result.failures },
++               status: result.failures.empty? ? :created : :multi_status
++      rescue ExpenseImporter::InvalidFile => e
++        render_error(:unprocessable_content, e.message)
++      end
++    end
++  end
++end
+diff --git a/app/jobs/large_expense_notification_job.rb b/app/jobs/large_expense_notification_job.rb
+new file mode 100644
+index 0000000..e0add95
+--- /dev/null
++++ b/app/jobs/large_expense_notification_job.rb
+@@ -0,0 +1,31 @@
++# Posts to Slack when an expense exceeds LARGE_EXPENSE_THRESHOLD_CENTS in its team's currency.
++class LargeExpenseNotificationJob < ApplicationJob
++  queue_as :default
++
++  THRESHOLD_CENTS = 50_000
++
++  retry_on CurrencyConverter::Error, SlackNotifier::Error, wait: 1.minute, attempts: 5
++  discard_on ActiveRecord::RecordNotFound
++
++  def perform(expense_id, converter: CurrencyConverter.new, notifier: SlackNotifier.new)
++    return unless notifier.configured?
++
++    expense = Expense.includes(member: :team).find(expense_id)
++    team = expense.member.team
++    amount = converter.convert(expense.amount_cents, expense.currency, team.currency)
++    return unless amount > THRESHOLD_CENTS
++
++    notifier.post(message(expense, team, amount))
++  end
++
++  private
++
++  def message(expense, team, amount)
++    "Large expense in #{team.name}: #{format_money(amount, team.currency)} " \
++      "(#{format_money(expense.amount_cents, expense.currency)}) from #{expense.member.email} - #{expense.description}"
++  end
++
++  def format_money(cents, currency)
++    format("%.2f %s", cents / 100.0, currency)
++  end
++end
+diff --git a/app/models/expense.rb b/app/models/expense.rb
+index 77baeeb..9f473a2 100644
+--- a/app/models/expense.rb
++++ b/app/models/expense.rb
+@@ -9,4 +9,6 @@ class Expense < ApplicationRecord
+   validates :currency, format: { with: /\A[A-Z]{3}\z/ }
+   validates :description, presence: true, length: { maximum: 500 }
+   validates :receipt_url, format: { with: %r{\Ahttps?://\S+\z}i }, allow_blank: true
++
++  after_create_commit { LargeExpenseNotificationJob.perform_later(id) }
+ end
+diff --git a/app/models/team.rb b/app/models/team.rb
+index 8f8eeb2..5139f34 100644
+--- a/app/models/team.rb
++++ b/app/models/team.rb
+@@ -2,5 +2,7 @@ class Team < ApplicationRecord
+   has_many :members, dependent: :destroy
+   has_many :expenses, through: :members
+ 
++  normalizes :currency, with: ->(c) { c.strip.upcase }
+   validates :name, presence: true
++  validates :currency, format: { with: /\A[A-Z]{3}\z/ }
+ end
+diff --git a/app/services/currency_converter.rb b/app/services/currency_converter.rb
+index f26fdb1..380fcf9 100644
+--- a/app/services/currency_converter.rb
++++ b/app/services/currency_converter.rb
+@@ -16,26 +16,31 @@ class CurrencyConverter
+ 
+   # Returns integer EUR cents.
+   def to_eur_cents(amount_cents, currency)
+-    currency = currency.to_s.upcase
+-    return amount_cents if currency == TARGET
++    convert(amount_cents, currency, TARGET)
++  end
++
++  def convert(amount_cents, from, to)
++    from = from.to_s.upcase
++    to = to.to_s.upcase
++    return amount_cents if from == to
+ 
+-    (amount_cents * rate(currency)).round
++    (amount_cents * rate(from, to)).round
+   end
+ 
+   def convert_expense(expense)
+     to_eur_cents(expense.amount_cents, expense.currency)
+   end
+ 
+-  def rate(currency)
++  def rate(currency, target = TARGET)
+     raise Error, "EXCHANGE_RATE_API_URL is not configured" if @base_url.blank?
+ 
+     uri = URI.parse("#{@base_url.chomp('/')}/latest")
+-    uri.query = URI.encode_www_form(base: currency, symbols: TARGET)
++    uri.query = URI.encode_www_form(base: currency, symbols: target)
+     response = get(uri)
+     raise Error, "exchange rate API returned HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+ 
+-    value = JSON.parse(response.body).dig("rates", TARGET)
+-    raise Error, "no #{TARGET} rate for #{currency}" unless value.is_a?(Numeric) && value.positive?
++    value = JSON.parse(response.body).dig("rates", target)
++    raise Error, "no #{target} rate for #{currency}" unless value.is_a?(Numeric) && value.positive?
+ 
+     value
+   rescue JSON::ParserError
+diff --git a/app/services/expense_importer.rb b/app/services/expense_importer.rb
+new file mode 100644
+index 0000000..1231389
+--- /dev/null
++++ b/app/services/expense_importer.rb
+@@ -0,0 +1,60 @@
++require "csv"
++
++# Imports expenses for one team from CSV. Valid rows are saved; invalid rows are reported with their line number.
++class ExpenseImporter
++  class InvalidFile < StandardError; end
++
++  REQUIRED_HEADERS = %w[member_email amount_cents currency description].freeze
++  MAX_ROWS = 1000
++
++  Result = Struct.new(:imported, :failures, keyword_init: true)
++
++  def initialize(team)
++    @team = team
++  end
++
++  def call(io)
++    table = parse(io)
++    members = @team.members.index_by(&:email)
++    result = Result.new(imported: 0, failures: [])
++
++    table.each.with_index(2) do |row, line|
++      errors = import_row(row, members)
++      if errors.empty?
++        result.imported += 1
++      else
++        result.failures << { line: line, member_email: row["member_email"], errors: errors }
++      end
++    end
++    result
++  end
++
++  private
++
++  def parse(io)
++    table = CSV.parse(io.read.to_s.delete_prefix("﻿"), headers: true, skip_blanks: true,
++                                                            header_converters: ->(h) { h.to_s.strip.downcase })
++    missing = REQUIRED_HEADERS - table.headers
++    raise InvalidFile, "Missing columns: #{missing.join(', ')}" if missing.any?
++    raise InvalidFile, "Too many rows (max #{MAX_ROWS})" if table.size > MAX_ROWS
++
++    table
++  rescue CSV::MalformedCSVError => e
++    raise InvalidFile, "Malformed CSV: #{e.message}"
++  rescue EncodingError
++    raise InvalidFile, "File must be UTF-8 text"
++  end
++
++  def import_row(row, members)
++    member = members[row["member_email"].to_s.strip.downcase]
++    return [ "member_email: not a member of this team" ] unless member
++
++    amount = row["amount_cents"].to_s.strip
++    return [ "amount_cents: must be a positive integer" ] unless amount.match?(/\A\d+\z/)
++
++    expense = member.expenses.new(amount_cents: amount.to_i, currency: row["currency"].to_s,
++                                  description: row["description"].to_s.strip,
++                                  receipt_url: row["receipt_url"].to_s.strip.presence)
++    expense.save ? [] : expense.errors.full_messages
++  end
++end
+diff --git a/app/services/slack_notifier.rb b/app/services/slack_notifier.rb
+new file mode 100644
+index 0000000..4337979
+--- /dev/null
++++ b/app/services/slack_notifier.rb
+@@ -0,0 +1,30 @@
++require "net/http"
++require "json"
++
++# Posts a text message to a Slack incoming webhook (SLACK_WEBHOOK_URL).
++class SlackNotifier
++  class Error < StandardError; end
++
++  TIMEOUT = 5
++
++  def initialize(webhook_url: ENV["SLACK_WEBHOOK_URL"])
++    @webhook_url = webhook_url
++  end
++
++  def configured? = @webhook_url.present?
++
++  def post(text)
++    raise Error, "SLACK_WEBHOOK_URL is not configured" unless configured?
++
++    uri = URI.parse(@webhook_url)
++    response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https",
++                               open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
++      http.request(Net::HTTP::Post.new(uri, "Content-Type" => "application/json").tap { |r| r.body = { text: text }.to_json })
++    end
++    raise Error, "Slack returned HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
++  rescue URI::InvalidURIError
++    raise Error, "invalid Slack webhook URL"
++  rescue Net::OpenTimeout, Net::ReadTimeout, SocketError, SystemCallError, OpenSSL::SSL::SSLError, EOFError => e
++    raise Error, "Slack unavailable (#{e.class})"
++  end
++end
+diff --git a/config/routes.rb b/config/routes.rb
+index b4757bd..ed54ef5 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -9,6 +9,7 @@ Rails.application.routes.draw do
+           post :reject
+         end
+       end
++      post "expenses/import", to: "expense_imports#create"
+       get "team/expenses_export", to: "team_exports#show", defaults: { format: "csv" }
+     end
+   end
+diff --git a/db/migrate/20261117000001_add_currency_to_teams.rb b/db/migrate/20261117000001_add_currency_to_teams.rb
+new file mode 100644
+index 0000000..47b5664
+--- /dev/null
++++ b/db/migrate/20261117000001_add_currency_to_teams.rb
+@@ -0,0 +1,5 @@
++class AddCurrencyToTeams < ActiveRecord::Migration[8.1]
++  def change
++    add_column :teams, :currency, :string, null: false, default: "EUR"
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index c10d302..6418fdb 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_11_15_000003) do
++ActiveRecord::Schema[8.1].define(version: 2026_11_17_000001) do
+   create_table "expenses", force: :cascade do |t|
+     t.integer "member_id", null: false
+     t.integer "amount_cents", null: false
+@@ -40,6 +40,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_15_000003) do
+     t.string "name", null: false
+     t.datetime "created_at", null: false
+     t.datetime "updated_at", null: false
++    t.string "currency", default: "EUR", null: false
+   end
+ 
+   add_foreign_key "expenses", "members"
+diff --git a/spec/jobs/large_expense_notification_job_spec.rb b/spec/jobs/large_expense_notification_job_spec.rb
+new file mode 100644
+index 0000000..303f5d7
+--- /dev/null
++++ b/spec/jobs/large_expense_notification_job_spec.rb
+@@ -0,0 +1,66 @@
++require "rails_helper"
++
++RSpec.describe LargeExpenseNotificationJob do
++  let(:converter) { CurrencyConverter.new(base_url: "https://rates.test") }
++  let(:notifier) { SlackNotifier.new(webhook_url: "https://hooks.slack.test/x") }
++  let(:team) { create(:team, currency: "EUR") }
++  let(:member) { create(:member, team: team) }
++  let!(:slack) { stub_request(:post, "https://hooks.slack.test/x").to_return(body: "ok") }
++
++  def run(expense)
++    described_class.perform_now(expense.id, converter: converter, notifier: notifier)
++  end
++
++  it "posts when the amount is over 500 in team currency" do
++    run(create(:expense, member: member, amount_cents: 50_001, description: "Offsite"))
++    expect(slack.with { |r| r.body.include?("500.01 EUR") && r.body.include?("Offsite") }).to have_been_requested
++  end
++
++  it "does not post at exactly 500" do
++    run(create(:expense, member: member, amount_cents: 50_000))
++    expect(slack).not_to have_been_requested
++  end
++
++  it "converts from the expense currency to the team currency" do
++    stub_request(:get, "https://rates.test/latest?base=USD&symbols=EUR")
++      .to_return(body: { rates: { EUR: 0.5 } }.to_json)
++    run(create(:expense, member: member, amount_cents: 80_000, currency: "USD"))
++    expect(slack).not_to have_been_requested
++    run(create(:expense, member: member, amount_cents: 120_000, currency: "USD"))
++    expect(slack).to have_been_requested.once
++  end
++
++  it "uses the team currency as the base for the threshold" do
++    team.update!(currency: "USD")
++    stub_request(:get, "https://rates.test/latest?base=EUR&symbols=USD")
++      .to_return(body: { rates: { USD: 2.0 } }.to_json)
++    run(create(:expense, member: member, amount_cents: 30_000, currency: "EUR"))
++    expect(slack).to have_been_requested
++  end
++
++  it "does nothing when Slack is not configured" do
++    expense = create(:expense, member: member, amount_cents: 99_999)
++    described_class.perform_now(expense.id, converter: converter, notifier: SlackNotifier.new(webhook_url: nil))
++    expect(slack).not_to have_been_requested
++  end
++
++  it "raises when the rate lookup fails so the job retries" do
++    stub_request(:get, /rates.test/).to_return(status: 503)
++    expense = create(:expense, member: member, amount_cents: 99_999, currency: "USD")
++    expect { described_class.new.perform(expense.id, converter: converter, notifier: notifier) }
++      .to raise_error(CurrencyConverter::Error)
++  end
++
++  it "is discarded if the expense is gone" do
++    expect { described_class.perform_now(0) }.not_to raise_error
++  end
++
++  it "is enqueued when an expense is created" do
++    expect { create(:expense, member: member) }.to have_enqueued_job(described_class)
++  end
++
++  it "is not enqueued when an expense is updated" do
++    expense = create(:expense, member: member)
++    expect { expense.update!(description: "x") }.not_to have_enqueued_job(described_class)
++  end
++end
+diff --git a/spec/models/team_spec.rb b/spec/models/team_spec.rb
+index 297043c..d498654 100644
+--- a/spec/models/team_spec.rb
++++ b/spec/models/team_spec.rb
+@@ -10,3 +10,14 @@ RSpec.describe Team do
+     expect(expense.member.team.expenses).to contain_exactly(expense)
+   end
+ end
++
++RSpec.describe Team, "currency" do
++  it "defaults to EUR and normalizes" do
++    expect(create(:team).currency).to eq "EUR"
++    expect(create(:team, currency: " usd ").currency).to eq "USD"
++  end
++
++  it "must be a 3-letter code" do
++    expect(build(:team, currency: "EURO")).not_to be_valid
++  end
++end
+diff --git a/spec/requests/api/v1/expense_imports_spec.rb b/spec/requests/api/v1/expense_imports_spec.rb
+new file mode 100644
+index 0000000..dbf265b
+--- /dev/null
++++ b/spec/requests/api/v1/expense_imports_spec.rb
+@@ -0,0 +1,91 @@
++require "rails_helper"
++
++RSpec.describe "Api::V1::ExpenseImports", type: :request do
++  let(:team) { create(:team) }
++  let(:admin) { create(:member, :admin, team: team) }
++  let(:member) { create(:member, team: team) }
++  let(:url) { "/api/v1/expenses/import" }
++
++  def upload(content, name: "expenses.csv")
++    file = Tempfile.new([ "up", ".csv" ])
++    file.write(content)
++    file.rewind
++    Rack::Test::UploadedFile.new(file.path, "text/csv", original_filename: name)
++  end
++
++  def post_csv(content, as: admin)
++    post url, params: { file: upload(content) }, headers: auth_headers(as)
++  end
++
++  it "imports valid rows and reports failed ones with line numbers" do
++    other = create(:member)
++    csv = <<~CSV
++      member_email,amount_cents,currency,description,receipt_url
++      #{member.email},1500,eur,Taxi,https://x.test/r
++      nobody@example.com,100,EUR,Ghost,
++      #{member.email},12.5,EUR,Decimal,
++      #{member.email},100,EURO,Bad currency,
++      #{other.email},100,EUR,Other team,
++      #{member.email},900,USD,Hotel,
++    CSV
++
++    expect { post_csv(csv) }.to change(Expense, :count).by(2)
++
++    expect(response).to have_http_status(:multi_status)
++    expect(json["imported"]).to eq 2
++    expect(json["failed"]).to eq 4
++    expect(json["failures"].map { |f| f["line"] }).to eq [ 3, 4, 5, 6 ]
++    expect(json["failures"][0]["errors"].first).to match(/not a member/)
++    expect(json["failures"][2]["errors"].join).to match(/Currency/)
++    expect(member.expenses.order(:id).first).to have_attributes(currency: "EUR", status: "pending", receipt_url: "https://x.test/r")
++  end
++
++  it "returns 201 when every row imports" do
++    post_csv("member_email,amount_cents,currency,description\n#{member.email},100,EUR,Pen\n")
++    expect(response).to have_http_status(:created)
++    expect(json).to include("imported" => 1, "failed" => 0, "failures" => [])
++  end
++
++  it "rejects a file with missing columns" do
++    expect { post_csv("member_email,amount_cents\na@b.c,1\n") }.not_to change(Expense, :count)
++    expect(response).to have_http_status(:unprocessable_content)
++    expect(json["error"]).to match(/Missing columns: currency, description/)
++  end
++
++  it "rejects malformed CSV" do
++    post_csv("member_email,amount_cents,currency,description\n\"unclosed,1,EUR,x\n")
++    expect(response).to have_http_status(:unprocessable_content)
++  end
++
++  it "rejects too many rows" do
++    rows = Array.new(ExpenseImporter::MAX_ROWS + 1) { "#{member.email},1,EUR,x" }
++    post_csv("member_email,amount_cents,currency,description\n#{rows.join("\n")}\n")
++    expect(response).to have_http_status(:unprocessable_content)
++    expect(Expense.count).to eq 0
++  end
++
++  it "rejects oversized files" do
++    post_csv("a" * (Api::V1::ExpenseImportsController::MAX_BYTES + 1))
++    expect(response).to have_http_status(:content_too_large)
++  end
++
++  it "requires a file" do
++    post url, headers: auth_headers(admin)
++    expect(response).to have_http_status(:bad_request)
++  end
++
++  it "rejects a non-upload file param" do
++    post url, params: { file: "text" }, headers: auth_headers(admin)
++    expect(response).to have_http_status(:bad_request)
++  end
++
++  it "is admin only" do
++    post_csv("member_email,amount_cents,currency,description\n", as: member)
++    expect(response).to have_http_status(:forbidden)
++  end
++
++  it "requires authentication" do
++    post url, params: { file: upload("x") }
++    expect(response).to have_http_status(:unauthorized)
++  end
++end
+diff --git a/spec/services/currency_converter_spec.rb b/spec/services/currency_converter_spec.rb
+index 7d5fd97..406f355 100644
+--- a/spec/services/currency_converter_spec.rb
++++ b/spec/services/currency_converter_spec.rb
+@@ -46,3 +46,17 @@ RSpec.describe CurrencyConverter do
+       .to raise_error(described_class::Error, /not configured/)
+   end
+ end
++
++RSpec.describe CurrencyConverter, "#convert" do
++  subject(:converter) { described_class.new(base_url: "https://rates.test") }
++
++  it "converts between arbitrary currencies" do
++    stub_request(:get, "https://rates.test/latest?base=EUR&symbols=USD")
++      .to_return(body: { rates: { USD: 1.1 } }.to_json)
++    expect(converter.convert(1000, "EUR", "usd")).to eq 1100
++  end
++
++  it "skips the API when currencies match" do
++    expect(converter.convert(1000, "USD", "usd")).to eq 1000
++  end
++end
+diff --git a/spec/services/slack_notifier_spec.rb b/spec/services/slack_notifier_spec.rb
+new file mode 100644
+index 0000000..27c1640
+--- /dev/null
++++ b/spec/services/slack_notifier_spec.rb
+@@ -0,0 +1,27 @@
++require "rails_helper"
++
++RSpec.describe SlackNotifier do
++  subject(:notifier) { described_class.new(webhook_url: "https://hooks.slack.test/T/B/X") }
++
++  it "posts the text as JSON" do
++    stub = stub_request(:post, "https://hooks.slack.test/T/B/X")
++           .with(body: { text: "hi" }.to_json, headers: { "Content-Type" => "application/json" })
++           .to_return(body: "ok")
++    notifier.post("hi")
++    expect(stub).to have_been_requested
++  end
++
++  it "raises Error on HTTP failure" do
++    stub_request(:post, /hooks.slack.test/).to_return(status: 500)
++    expect { notifier.post("hi") }.to raise_error(described_class::Error, /500/)
++  end
++
++  it "raises Error on timeout" do
++    stub_request(:post, /hooks.slack.test/).to_timeout
++    expect { notifier.post("hi") }.to raise_error(described_class::Error, /unavailable/)
++  end
++
++  it "raises Error when unconfigured" do
++    expect { described_class.new(webhook_url: nil).post("hi") }.to raise_error(described_class::Error, /not configured/)
++  end
++end

@@ -102,6 +102,68 @@ module Rubyslop
       end
     end
 
+    class UnexplainedInvalid < Rule
+      include SpecRule
+
+      meta id: "Spec/UnexplainedInvalid", severity: :warning,
+           summary: "Example ends by asserting a record is invalid without checking which error"
+
+      FALSY = %i[be_falsey be_falsy].freeze
+      ERROR_CHECKS = %i[errors full_messages of_kind? added? have_error have_errors_on have_error_on].freeze
+
+      def check(file)
+        offenses = []
+        each_example(file) do |example, _|
+          assertion = nil
+          explained = false
+          AST.each_call(example.block) do |call|
+            explained ||= ERROR_CHECKS.include?(call.name)
+            next unless AST.call_named?(call, *RSpecDSL::RUNNERS)
+
+            assertion = invalid_assertion?(call) ? call : nil
+          end
+          next if assertion.nil? || explained
+
+          offenses << offense(file, assertion,
+                              "Asserts the record is invalid without checking which error, so it stays green when it " \
+                              "fails for an unrelated reason (a factory missing a field). Assert `errors[:attribute]` " \
+                              "or `errors.of_kind?(:attribute, :blank)`")
+        end
+        offenses
+      end
+
+      private
+
+      def invalid_assertion?(call)
+        return false unless AST.call_named?(call, *RSpecDSL::RUNNERS) && call.receiver.is_a?(Prism::CallNode)
+
+        matcher = AST.args(call).first
+        return false unless matcher.is_a?(Prism::CallNode) && matcher.receiver.nil?
+
+        negated = call.name != :to
+        return record_invalid_error?(matcher) if !negated && call.receiver.block
+
+        actual = AST.args(call.receiver).first
+        validity_call = AST.call_named?(actual, :valid?, :save)
+        if negated
+          matcher.name == :be_valid || (validity_call && matcher.name == :be_truthy)
+        else
+          matcher.name == :be_invalid || (validity_call && falsy_matcher?(matcher))
+        end
+      end
+
+      def falsy_matcher?(matcher)
+        return true if FALSY.include?(matcher.name)
+
+        %i[be eq eql equal].include?(matcher.name) && AST.args(matcher).first.is_a?(Prism::FalseNode)
+      end
+
+      def record_invalid_error?(matcher)
+        matcher.name == :raise_error && AST.args(matcher).size == 1 && matcher.block.nil? &&
+          AST.const_name(AST.args(matcher).first)&.end_with?("RecordInvalid")
+      end
+    end
+
     class AssertsStubbedValue < Rule
       include SpecRule
 

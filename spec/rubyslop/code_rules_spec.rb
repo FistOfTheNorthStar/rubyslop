@@ -4,6 +4,18 @@ require "spec_helper"
 
 RSpec.describe "code rules" do
   describe "Errors/SwallowedException" do
+    it "accepts a broad rescue the author already acknowledged with a RuboCop disable" do
+      found = offenses("Errors/SwallowedException", <<~RUBY)
+        detail = JSON.parse(body)["detail"] rescue nil # rubocop:disable Style/RescueModifier
+        begin
+          work
+        rescue StandardError # rubocop:disable Lint/SuppressedException
+        end
+        other = JSON.parse(body) rescue nil # rubocop:disable Layout/LineLength
+      RUBY
+      expect(lines_of(found)).to eq [6]
+    end
+
     it "flags a bare rescue that logs and returns a blank value" do
       found = offenses("Errors/SwallowedException", <<~RUBY)
         def totals

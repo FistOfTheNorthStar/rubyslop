@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "digest"
 
 module Rubyslop
   module Formatters
@@ -9,9 +10,8 @@ module Rubyslop
     module_function
 
     def for(name)
-      { "text" => Text, "summary" => Summary, "json" => Json }.fetch(name) do
-        raise Error, "unknown format #{name.inspect} (text, summary, json)"
-      end
+      formats = { "text" => Text, "summary" => Summary, "json" => Json, "sarif" => Sarif, "codeclimate" => CodeClimate }
+      formats.fetch(name) { raise Error, "unknown format #{name.inspect} (#{formats.keys.join(', ')})" }
     end
 
     def counts_by_rule(result)
@@ -76,6 +76,75 @@ module Rubyslop
           offenses: result.offenses.map(&:to_h),
           errors: result.errors
         )
+      end
+    end
+    module Sarif
+      LEVEL = { error: "error", warning: "warning", info: "note" }.freeze
+
+      module_function
+
+      def render(result, io)
+        rules = RULES.sort_by(&:id)
+        io.puts JSON.pretty_generate(
+          "$schema" => "https://json.schemastore.org/sarif-2.1.0.json",
+          "version" => "2.1.0",
+          "runs" => [{
+            "tool" => { "driver" => driver(rules) },
+            "results" => result.offenses.reject(&:fixed).map { |offense| result_for(offense, rules) }
+          }]
+        )
+      end
+
+      def driver(rules)
+        {
+          "name" => "rubyslop",
+          "version" => VERSION,
+          "informationUri" => "https://github.com/FistOfTheNorthStar/rubyslop",
+          "rules" => rules.map do |rule|
+            { "id" => rule.id, "shortDescription" => { "text" => rule.summary },
+              "defaultConfiguration" => { "level" => LEVEL.fetch(rule.severity) } }
+          end
+        }
+      end
+
+      def result_for(offense, rules)
+        {
+          "ruleId" => offense.rule_id,
+          "ruleIndex" => rules.index { |rule| rule.id == offense.rule_id },
+          "level" => LEVEL.fetch(offense.severity),
+          "message" => { "text" => offense.message },
+          "locations" => [{
+            "physicalLocation" => {
+              "artifactLocation" => { "uri" => offense.path, "uriBaseId" => "%SRCROOT%" },
+              "region" => { "startLine" => offense.line, "startColumn" => offense.column, "endLine" => offense.end_line }
+            }
+          }]
+        }
+      end
+    end
+
+    module CodeClimate
+      SEVERITY = { error: "major", warning: "minor", info: "info" }.freeze
+
+      module_function
+
+      # IMPORTANT: Fingerprints leave out line numbers so GitLab doesn't report a finding as new when code above it moves.
+      def render(result, io)
+        seen = Hash.new(0)
+        issues = result.offenses.reject(&:fixed).map do |offense|
+          key = [offense.rule_id, offense.path, offense.message]
+          seen[key] += 1
+          {
+            "type" => "issue",
+            "check_name" => offense.rule_id,
+            "description" => "#{offense.rule_id}: #{offense.message}",
+            "categories" => ["Bug Risk"],
+            "severity" => SEVERITY.fetch(offense.severity),
+            "fingerprint" => Digest::SHA256.hexdigest([*key, seen[key]].join("\0")),
+            "location" => { "path" => offense.path, "lines" => { "begin" => offense.line, "end" => offense.end_line } }
+          }
+        end
+        io.puts JSON.pretty_generate(issues)
       end
     end
   end

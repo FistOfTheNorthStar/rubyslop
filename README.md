@@ -15,14 +15,37 @@ and "does this helper assert?".
 exe/rubyslop ../admin                 # whole project (a directory with a Gemfile is the root)
 exe/rubyslop -f summary ../admin      # counts per rule, per KLOC, worst files
 exe/rubyslop -r ../admin app/models   # only some paths (the index still covers everything)
-exe/rubyslop -r ../admin --changed origin/main   # files changed on a branch, for MR checks
+exe/rubyslop -r ../admin --changed origin/main   # only lines changed since branching, for MR checks
 exe/rubyslop --only Spec,Errors ../admin
 exe/rubyslop -f json ../admin
+exe/rubyslop -f sarif ../admin > rubyslop.sarif     # GitHub code scanning and other SARIF viewers
+exe/rubyslop -f codeclimate ../admin > gl-code-quality.json   # GitLab merge request widget
 exe/rubyslop --list-rules
 exe/rubyslop --fix --only Comments/Unmarked .     # apply corrections in place
 ```
 
 Exit code: 1 when an offense reaches `--fail-level` (default `error`), 2 on usage errors.
+
+`--changed REF` diffs the working tree against the merge base with REF and reports only offenses on
+changed lines, plus everything in untracked files. Commits that landed on REF after you branched
+don't show up, and neither does old code you didn't touch. `--all-lines` reports every offense in
+the changed files instead. Besides `*.rb`, rubyslop reads `Gemfile`, `*.gemspec` and `*.rake`.
+
+In GitLab CI:
+
+```yaml
+rubyslop:
+  script:
+    - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+    - rubyslop --changed origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME -f codeclimate > gl-code-quality.json
+  artifacts:
+    reports:
+      codequality: gl-code-quality.json
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+```
+
+The fingerprints leave out line numbers, so a finding stays the same finding when code above it moves.
 
 Suppress one line with `# rubyslop:disable Rule/Id` (same line) or
 `# rubyslop:disable-next-line Rule/Id`. Project config goes in `.rubyslop.yml`:
@@ -45,10 +68,12 @@ rules:
 
 `Comments/Unmarked` lets only two kinds of comment stay:
 
-1. **Marked comments**, which start with `# IMPORTANT:`. A marked first line keeps the whole block:
+1. **Marked comments**, which start with `# IMPORTANT:`. A marker keeps its line and the rest of
+   the block below it. Lines above the marker in the same block, such as a section label, still go:
    ```ruby
+   # Jobs                                        <- removed
    # IMPORTANT: Menuez-app returns 404 for archived users,
-   # so a missing user is not an error here.
+   # so a missing user is not an error here.     <- kept with the marked line
    ```
 2. **Machine instructions**:
    - magic comments (`frozen_string_literal`, `encoding`, `shareable_constant_value`, …) and shebangs
@@ -73,7 +98,8 @@ to the original.
 
 | Rule | Sev | Flags |
 |---|---|---|
-| `Errors/SwallowedException` | E | `rescue => e` / `rescue nil` whose body only logs or returns a blank value |
+| `Errors/SwallowedException` | E | `rescue => e` / `rescue nil` whose body only logs or returns a blank value (a `rubocop:disable Style/RescueModifier`-style comment counts as acknowledged) |
+| `Security/HardcodedSecret` | E | Credentials in URLs (`https://user:token@host`, Gemfile git sources too), `?api_key=` values, GitLab/GitHub/Slack/Stripe/AWS token formats, private keys. The message never repeats the secret |
 | `Comments/Unmarked` | W | Any comment not marked `# IMPORTANT:` and not a machine instruction (fixable) |
 | `Comments/NarratingComment` | W | `# Find the user by id` above `user = User.find(id)` |
 | `Comments/AiVoice` | W | "in a real app…", "you may want to…", "Updated to use…", Arrange/Act/Assert, emoji |
@@ -84,8 +110,10 @@ to the original.
 | `Structure/HollowService` | W | Service class whose only method is a one-expression `call` |
 | `Rails/RenderWholeRecord` | W | `render json: @user`: every column becomes public API |
 | `Rails/BroadAuthSkip` | E | `skip_before_action :authenticate…` without `only:` and without a comment saying why |
+| `Rails/RouteActionMismatch` | W | Routes to a missing controller or action (e.g. `resources :x` without `only:` when the controller has 3 of the 7 actions); public controller methods no route reaches. Reads `config/routes.rb` statically: namespaces, scopes, concerns, `draw`, `devise_for`; goes quiet on routes it can't read |
 | `Rails/OutdatedIdiom` | W | `Rails.application.secrets`, `update_attributes`, `cache_classes`, `to_s(:db)`, `params.require.permit` on Rails 8 |
 | `Spec/CannotFail` | E | No assertion; only `not_to raise_error` / `be_present` / `be_a(Hash)`; `expect(x).to eq(x)` |
+| `Spec/UnexplainedInvalid` | W | An example that ends with `not_to be_valid` / `raise_error(RecordInvalid)` and never checks `errors`: it passes for any validation failure |
 | `Spec/AssertsStubbedValue` | E | `allow(x).to receive(:y).and_return(1)` then `expect(x.y).to eq 1` |
 | `Spec/StubsObjectUnderTest` | E | `allow(subject)`, `allow(described_class)`, `allow_any_instance_of(described_class)` |
 | `Spec/StubsInternalCode` | W | Stubs/doubles of the project's own classes (cross-file); stub HTTP, time, randomness instead |
@@ -112,10 +140,45 @@ First pass on `../admin` (Rails 8.1, 574 files, 21.7k LOC; 0.9 s):
   - The 89 `Spec/StubsInternalCode` findings (mostly `ApiRequest`) are exactly what
     `admin/REVIEW.md` calls out as hiding silent-`nil` bugs.
 
+Merge-request mode, on the 13 most recent `../admin` branches with Ruby changes:
+
+- Reporting whole changed files gave 7–513 findings per branch, mostly old code the branch didn't
+  touch. Limiting to changed lines cut that by 5–13× (for example 507 → 38 on a 213-file RuboCop
+  branch). That is why `--changed` reports changed lines by default.
+- Of the 11 non-comment findings on changed lines, 10 were real. Examples: a JSON parse whose
+  `rescue nil` had been rewritten into an equally broad `rescue StandardError`, and `send` to a
+  private method in a new spec. The eleventh was a `rescue nil` the author had already acknowledged
+  with a `rubocop:disable`, so that now counts as acknowledged.
+
+New rules on `../admin`:
+- `Security/HardcodedSecret` found the deploy token in the Gemfile's git source. Its first version
+  also flagged the Sentry DSN, whose key is public by design, so Sentry DSNs are now exempt.
+- `Spec/UnexplainedInvalid` flagged a `not_to be_valid` that only checks setup, so it now fires only
+  when invalidity is the last thing the example asserts.
+- `Rails/RouteActionMismatch` read all 558 routes and found no mismatches. The admin routes are in
+  good shape.
+
+### Agent-written corpus
+
+`corpus/*.patch` holds features written by coding agents into copies of `sandbox/` from short,
+rushed briefs, without knowing rubyslop exists. Apply one with `git apply` inside `sandbox/`.
+
+- **`billing.patch`** (Haiku; Stripe payouts, webhooks, team totals; 700 lines): 1 finding.
+  `rescue {}` turned an unparseable Stripe error body into `{}`.
+- **`notify.patch`** (Sonnet; Slack alert, CSV import; 380 lines): 2 findings. An example only
+  asserts `not_to raise_error`, and an example ends with `not_to be_valid` without saying which
+  validation failed.
+
+No false positives, and the code was otherwise solid: idempotency keys, row locks, signature checks.
+With a clear brief, current agents produce little of the textbook slop. What gets through is spec
+weakness and broad rescues. One miss worth a future rule: a comment naming
+`LARGE_EXPENSE_THRESHOLD_CENTS` above a constant that is actually called `THRESHOLD_CENTS`, i.e. a
+comment that references an identifier which doesn't exist.
+
 `sandbox/` is a fresh Rails 8.1 app (SQLite, Solid Queue, RSpec, WebMock) for developing rules
 against. Its expenses API was written by a coding agent from a plain feature brief, without knowing
 about rubyslop. It came out clean (2 findings), which is a data point in itself: a clear brief
-produced little slop. Messier agent sessions are the next thing to collect.
+produced little slop.
 
 ## Development
 

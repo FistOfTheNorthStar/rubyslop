@@ -184,13 +184,15 @@ module Rubyslop
         comments.slice_when { |previous, current| current.location.start_line != last_line(previous) + 1 }.to_a
       end
 
+      # IMPORTANT: A marker keeps its line and the rest of the block below it, so a marked paragraph survives whole.
       def block_offenses(file, block)
-        return [] if marked?(block.first)
         return [] if options["keep_yard"] && block.any? { |comment| comment.slice.match?(YARD_TAG) }
 
-        block.slice_when { |previous, current| keep?(previous) != keep?(current) }
-             .reject { |run| keep?(run.first) }
-             .map { |run| run_offense(file, run) }
+        marked = false
+        kept = block.map { |comment| (marked ||= marked?(comment)) || machine?(comment) }
+        block.zip(kept).slice_when { |(_, previous), (_, current)| previous != current }
+             .reject { |run| run.first.last }
+             .map { |run| run_offense(file, run.map(&:first)) }
       end
 
       def run_offense(file, run)

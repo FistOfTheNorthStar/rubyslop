@@ -7,6 +7,8 @@ module Rubyslop
   end
 
   class Runner
+    PATTERNS = ["**/*.rb", "**/*.rake", "**/*.gemspec", "**/Gemfile", "**/gems.rb"].freeze
+
     def initialize(root:, targets: [], only: nil, config: nil)
       @root = File.expand_path(root)
       @targets = targets.map { |target| relative(target) }
@@ -29,7 +31,7 @@ module Rubyslop
     private
 
     def discover
-      Dir.glob("**/*.rb", base: @root).sort.filter_map do |relative_path|
+      Dir.glob(PATTERNS, base: @root).sort.uniq.filter_map do |relative_path|
         next if @config.excluded?(relative_path)
 
         SourceFile.new(File.join(@root, relative_path), root: @root)

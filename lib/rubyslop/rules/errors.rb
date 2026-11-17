@@ -9,15 +9,18 @@ module Rubyslop
       BROAD = %w[StandardError Exception RuntimeError].freeze
       LOG_METHODS = %i[debug info warn error fatal unknown].freeze
       PRINT_METHODS = %i[puts warn p pp print].freeze
+      ACKNOWLEDGED = %r{rubocop:disable\s+.*(Style/RescueModifier|Style/RescueStandardError|Lint/SuppressedException|Lint/RescueException)}
 
       def check(file)
         offenses = []
         AST.walk(file.ast) do |node, _|
           case node
           when Prism::RescueNode
+            next if acknowledged?(file, node.location.start_line)
+
             offenses << offense(file, node, message_for(node)) if broad?(node) && silent_body?(node.statements)
           when Prism::RescueModifierNode
-            if silent?(node.rescue_expression)
+            if silent?(node.rescue_expression) && !acknowledged?(file, node.keyword_loc.start_line)
               offenses << offense(file, node.keyword_loc,
                                   "`rescue #{AST.source(node.rescue_expression)}` modifier hides every StandardError")
             end
@@ -27,6 +30,12 @@ module Rubyslop
       end
 
       private
+
+      def acknowledged?(file, line)
+        file.comments.any? do |comment|
+          [line, line - 1].include?(comment.location.start_line) && comment.slice.match?(ACKNOWLEDGED)
+        end
+      end
 
       def message_for(node)
         caught = node.exceptions.empty? ? "StandardError" : node.exceptions.map(&:slice).join(", ")

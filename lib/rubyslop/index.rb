@@ -12,6 +12,34 @@ module Rubyslop
       @inherited = Set.new
       @mixed_in = Set.new
       @spec_helpers = {}
+      @superclasses = {}
+      @mixins = Hash.new { |hash, key| hash[key] = [] }
+      @dynamic = Set.new
+      @config_files = []
+    end
+
+    attr_reader :config_files
+
+    def config_file(suffix) = @config_files.find { |file| file.relative_path.end_with?(suffix) }
+
+    def classes = @classes.keys
+
+    def methods_of(full) = @classes.fetch(full, {})
+
+    # IMPORTANT: :unknown when the chain reaches code outside the project (gems, define_method), so callers stay quiet.
+    def method_lookup(full, method_name, seen = Set.new)
+      return :unknown if full.nil? || @dynamic.include?(full)
+      return :missing if seen.include?(full)
+
+      seen << full
+      visibility = methods_of(full)[method_name]
+      return visibility == :public ? :found : :missing if visibility
+
+      results = @mixins[full].map { |mixin| method_lookup(resolve(mixin), method_name, seen) }
+      results << superclass_lookup(full, method_name, seen)
+      return :found if results.include?(:found)
+
+      results.include?(:unknown) ? :unknown : :missing
     end
 
     def expectation_helpers
@@ -27,6 +55,7 @@ module Rubyslop
     end
 
     def add(file)
+      @config_files << file if file.relative_path.match?(%r{(\A|/)config/})
       if file.test_code?
         index_expectation_helpers(file.ast)
         scan_mixins(file.ast)
@@ -61,6 +90,15 @@ module Rubyslop
 
     private
 
+    FRAMEWORK_BASES = %w[ActionController::Base ActionController::API ActionController::Metal].freeze
+
+    def superclass_lookup(full, method_name, seen)
+      superclass = @superclasses[full] or return :missing
+      return :missing if FRAMEWORK_BASES.include?(superclass.delete_prefix("::"))
+
+      method_lookup(resolve(superclass), method_name, seen)
+    end
+
     def visibilities_of(method_name)
       @classes.each_value.filter_map { |methods| methods[method_name] }
     end
@@ -89,6 +127,7 @@ module Rubyslop
       end
       if node.is_a?(Prism::ClassNode) && (superclass = AST.const_name(node.superclass))
         @inherited << superclass.split("::").last
+        @superclasses[full] = superclass
       end
       scan_body(node.body, full)
     end
@@ -98,9 +137,12 @@ module Rubyslop
       AST.statements(body).each do |statement|
         case statement
         when Prism::DefNode
+          @dynamic << owner if statement.name == :method_missing
           define(owner, statement.name, statement.receiver ? :public : visibility)
         when Prism::SingletonClassNode
           scan_body(statement.body, owner)
+        when Prism::AliasMethodNode
+          (name = AST.symbol_value(statement.new_name)) && define(owner, name, visibility)
         when Prism::ClassNode, Prism::ModuleNode
           scan(statement, owner.split("::"))
         when Prism::CallNode
@@ -120,11 +162,20 @@ module Rubyslop
       elsif call.receiver.nil? && ATTR_CALLS.include?(call.name)
         define_attrs(call, owner, visibility)
       elsif call.receiver.nil? && MIXIN_CALLS.include?(call.name)
-        AST.args(call).each { |arg| (name = AST.const_name(arg)) && @mixed_in << name.split("::").last }
+        AST.args(call).each { |arg| (name = AST.const_name(arg)) && mixin(owner, name, call.name) }
+      elsif call.receiver.nil? && call.name == :alias_method
+        (name = AST.symbol_value(AST.args(call).first)) && define(owner, name, visibility)
+      elsif call.receiver.nil? && call.name == :define_method
+        @dynamic << owner
       else
         scan(call, owner.split("::"))
       end
       visibility
+    end
+
+    def mixin(owner, name, kind)
+      @mixed_in << name.split("::").last
+      @mixins[owner] << name unless kind == :extend
     end
 
     def apply_visibility(argument, owner, visibility)

@@ -57,6 +57,11 @@ RSpec.describe "Comments/Unmarked" do
       .to eq [[3, 3, "Trailing comment"], [1, 2, "2-line comment"]]
   end
 
+  it "keeps a marked line and the rest of its block, dropping the labels above it" do
+    source = "# Jobs\n# IMPORTANT: No jobs yet;\n# Sidekiq stays so one can be added.\ngem \"sidekiq\"\n"
+    expect(fixed_source(source)).to eq "# IMPORTANT: No jobs yet;\n# Sidekiq stays so one can be added.\ngem \"sidekiq\"\n"
+  end
+
   it "removes =begin/=end blocks" do
     expect(fixed_source("x = 1\n=begin\nold docs\n=end\ny = 2\n")).to eq "x = 1\ny = 2\n"
   end

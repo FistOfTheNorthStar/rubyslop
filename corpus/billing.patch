@@ -1,0 +1,876 @@
+diff --git a/app/controllers/api/v1/expenses_controller.rb b/app/controllers/api/v1/expenses_controller.rb
+index 109f211..e58763b 100644
+--- a/app/controllers/api/v1/expenses_controller.rb
++++ b/app/controllers/api/v1/expenses_controller.rb
+@@ -1,8 +1,16 @@
+ module Api
+   module V1
+     class ExpensesController < BaseController
+-      before_action :require_admin!, only: %i[approve reject]
+-      before_action :set_expense, only: %i[show update destroy approve reject]
++      REIMBURSE_STATUS = {
++        unavailable: :service_unavailable,
++        conflict: :conflict,
++        unprocessable: :unprocessable_content,
++        payment_failed: :unprocessable_content,
++        bad_gateway: :bad_gateway
++      }.freeze
++
++      before_action :require_admin!, only: %i[approve reject reimburse]
++      before_action :set_expense, only: %i[show update destroy approve reject reimburse]
+       before_action :require_owner_or_admin!, only: %i[update destroy]
+ 
+       def index
+@@ -36,6 +44,8 @@ module Api
+       end
+ 
+       def destroy
++        return render_error(:conflict, "Reimbursed expenses cannot be deleted") if @expense.reimbursement
++
+         @expense.destroy!
+         head :no_content
+       end
+@@ -43,6 +53,13 @@ module Api
+       def approve = transition("approved")
+       def reject = transition("rejected")
+ 
++      def reimburse
++        reimbursement = ReimbursementPayer.new(@expense).call
++        render json: reimbursement.as_api_json, status: :accepted
++      rescue ReimbursementPayer::Error => e
++        render_error(REIMBURSE_STATUS.fetch(e.code), e.message)
++      end
++
+       private
+ 
+       def team_expenses
+diff --git a/app/controllers/api/v1/stripe_webhooks_controller.rb b/app/controllers/api/v1/stripe_webhooks_controller.rb
+new file mode 100644
+index 0000000..fb366dd
+--- /dev/null
++++ b/app/controllers/api/v1/stripe_webhooks_controller.rb
+@@ -0,0 +1,46 @@
++module Api
++  module V1
++    # Unauthenticated by design: requests are authenticated by the Stripe-Signature header.
++    class StripeWebhooksController < ActionController::API
++      def create
++        event = StripeClient.parse_webhook!(payload: request.raw_post,
++                                            signature_header: request.headers["Stripe-Signature"])
++        handle(event)
++        head :ok
++      rescue StripeClient::SignatureError => e
++        render json: { error: e.message }, status: :bad_request
++      end
++
++      private
++
++      def handle(event)
++        object = event.dig("data", "object") || {}
++        case event["type"]
++        when "transfer.created" then mark_paid(object)
++        when "transfer.reversed" then mark_failed(object, "transfer reversed by Stripe")
++        end
++      end
++
++      def mark_paid(transfer)
++        reimbursement = find_reimbursement(transfer) or return
++        return if reimbursement.paid?
++
++        reimbursement.update!(status: "paid", paid_at: Time.current, stripe_transfer_id: transfer["id"], failure_reason: nil)
++      end
++
++      def mark_failed(transfer, reason)
++        reimbursement = find_reimbursement(transfer) or return
++        return unless reimbursement.stripe_transfer_id == transfer["id"]
++
++        reimbursement.update!(status: "failed", failure_reason: reason)
++      end
++
++      # The transfer id is authoritative once stored. Metadata covers the window where the
++      # webhook arrives before the payer has saved the transfer id.
++      def find_reimbursement(transfer)
++        Reimbursement.find_by(stripe_transfer_id: transfer["id"]) ||
++          Reimbursement.find_by(id: transfer.dig("metadata", "reimbursement_id"), stripe_transfer_id: nil)
++      end
++    end
++  end
++end
+diff --git a/app/controllers/api/v1/team_reimbursements_controller.rb b/app/controllers/api/v1/team_reimbursements_controller.rb
+new file mode 100644
+index 0000000..a8aede4
+--- /dev/null
++++ b/app/controllers/api/v1/team_reimbursements_controller.rb
+@@ -0,0 +1,21 @@
++module Api
++  module V1
++    class TeamReimbursementsController < BaseController
++      before_action :require_admin!
++
++      def index
++        scope = Reimbursement.where(team_id: current_member.team_id)
++        scope = scope.where(status: params[:status]) if Reimbursement.statuses.key?(params[:status])
++
++        reimbursements = scope.includes(:expense).order(:id)
++        totals = scope.unscope(:order).group(:status, :currency)
++                      .pluck(:status, :currency, Arel.sql("COUNT(*)"), Arel.sql("SUM(amount_cents)"))
++
++        render json: {
++          reimbursements: reimbursements.map(&:as_api_json),
++          totals: totals.map { |status, currency, count, cents| { status:, currency:, count:, amount_cents: cents } }
++        }
++      end
++    end
++  end
++end
+diff --git a/app/models/expense.rb b/app/models/expense.rb
+index 77baeeb..ef3d5d1 100644
+--- a/app/models/expense.rb
++++ b/app/models/expense.rb
+@@ -1,6 +1,7 @@
+ class Expense < ApplicationRecord
+   belongs_to :member
+   has_one :team, through: :member
++  has_one :reimbursement, dependent: :restrict_with_exception
+ 
+   enum :status, { pending: "pending", approved: "approved", rejected: "rejected" }, default: :pending
+ 
+diff --git a/app/models/reimbursement.rb b/app/models/reimbursement.rb
+new file mode 100644
+index 0000000..47619b4
+--- /dev/null
++++ b/app/models/reimbursement.rb
+@@ -0,0 +1,15 @@
++class Reimbursement < ApplicationRecord
++  belongs_to :team
++  belongs_to :expense
++
++  enum :status, { pending: "pending", paid: "paid", failed: "failed" }, default: :pending
++
++  validates :amount_cents, numericality: { only_integer: true, greater_than: 0 }
++  validates :currency, format: { with: /\A[A-Z]{3}\z/ }
++
++  def as_api_json
++    as_json(only: %i[id expense_id amount_cents currency status attempts stripe_transfer_id
++                     failure_reason paid_at created_at updated_at])
++      .merge("member_id" => expense.member_id)
++  end
++end
+diff --git a/app/services/reimbursement_payer.rb b/app/services/reimbursement_payer.rb
+new file mode 100644
+index 0000000..43e25d3
+--- /dev/null
++++ b/app/services/reimbursement_payer.rb
+@@ -0,0 +1,76 @@
++# Pays an approved expense out to its member via a Stripe transfer.
++#
++# Outcomes:
++# - Stripe rejects the request (4xx): reimbursement is marked failed and may be retried.
++# - Stripe is ambiguous (timeout, 5xx): reimbursement stays pending; the transfer may or may not exist.
++# - Success: reimbursement stays pending until the transfer.created webhook marks it paid.
++class ReimbursementPayer
++  class Error < StandardError
++    attr_reader :code
++
++    def initialize(message, code:)
++      super(message)
++      @code = code
++    end
++  end
++
++  def initialize(expense, client: StripeClient.new)
++    @expense = expense
++    @client = client
++  end
++
++  def call
++    raise Error.new("Stripe is not configured", code: :unavailable) unless @client.configured?
++
++    reimbursement = reserve!
++    send_transfer(reimbursement)
++  end
++
++  private
++
++  def reserve!
++    @expense.with_lock do
++      raise Error.new("Only approved expenses can be reimbursed", code: :conflict) unless @expense.approved?
++      raise Error.new("Member has no Stripe account", code: :unprocessable) if @expense.member.stripe_account_id.blank?
++
++      reimbursement = Reimbursement.find_or_initialize_by(expense: @expense) do |r|
++        r.team_id = @expense.member.team_id
++        r.amount_cents = @expense.amount_cents
++        r.currency = @expense.currency
++      end
++
++      case reimbursement.status
++      when "paid"
++        raise Error.new("Expense is already reimbursed", code: :conflict)
++      when "pending"
++        raise Error.new("Reimbursement is already in progress", code: :conflict) if reimbursement.stripe_transfer_id
++      when "failed"
++        reimbursement.attempts += 1
++      end
++
++      reimbursement.status = "pending"
++      reimbursement.failure_reason = nil
++      reimbursement.save!
++      reimbursement
++    end
++  end
++
++  def send_transfer(reimbursement)
++    transfer = @client.create_transfer(
++      amount_cents: reimbursement.amount_cents,
++      currency: reimbursement.currency,
++      destination: @expense.member.stripe_account_id,
++      metadata: { reimbursement_id: reimbursement.id, expense_id: @expense.id },
++      idempotency_key: "reimbursement-#{reimbursement.id}-#{reimbursement.attempts}"
++    )
++    reimbursement.update!(stripe_transfer_id: transfer.fetch("id"))
++    reimbursement
++  rescue StripeClient::Error => e
++    if e.definitive?
++      reimbursement.update!(status: "failed", failure_reason: e.message)
++    end
++    raise Error.new(e.message, code: e.definitive? ? :payment_failed : :bad_gateway)
++  rescue KeyError
++    raise Error.new("Stripe response missing transfer id", code: :bad_gateway)
++  end
++end
+diff --git a/app/services/stripe_client.rb b/app/services/stripe_client.rb
+new file mode 100644
+index 0000000..638dbb6
+--- /dev/null
++++ b/app/services/stripe_client.rb
+@@ -0,0 +1,92 @@
++require "net/http"
++require "json"
++require "openssl"
++
++# Minimal Stripe HTTP client (no gem). Only what reimbursements need.
++class StripeClient
++  class Error < StandardError
++    attr_reader :status
++
++    def initialize(message, status: nil)
++      super(message)
++      @status = status
++    end
++
++    # A 4xx means Stripe definitively rejected the request, so nothing was moved.
++    def definitive?
++      status.present? && status >= 400 && status < 500
++    end
++  end
++
++  class SignatureError < StandardError; end
++
++  TIMEOUT = 10
++  WEBHOOK_TOLERANCE = 300
++
++  def initialize(secret_key: ENV["STRIPE_SECRET_KEY"], base_url: ENV.fetch("STRIPE_API_BASE", "https://api.stripe.com"))
++    @secret_key = secret_key
++    @base_url = base_url
++  end
++
++  def configured?
++    @secret_key.present?
++  end
++
++  # Moves funds from the platform balance to a connected account.
++  def create_transfer(amount_cents:, currency:, destination:, metadata: {}, idempotency_key:)
++    post("/v1/transfers", {
++      "amount" => amount_cents,
++      "currency" => currency.downcase,
++      "destination" => destination,
++      **metadata.to_h { |k, v| [ "metadata[#{k}]", v ] }
++    }, idempotency_key: idempotency_key)
++  end
++
++  # Verifies a Stripe-Signature header (https://docs.stripe.com/webhooks#verify-manually)
++  # and returns the parsed event. Raises SignatureError on any mismatch or stale timestamp.
++  def self.parse_webhook!(payload:, signature_header:, secret: ENV["STRIPE_WEBHOOK_SECRET"], now: Time.current)
++    raise SignatureError, "webhook secret is not configured" if secret.blank?
++
++    parts = signature_header.to_s.split(",").map { |p| p.split("=", 2) }.to_h
++    timestamp = Integer(parts["t"], exception: false)
++    raise SignatureError, "missing timestamp" unless timestamp
++    raise SignatureError, "timestamp outside tolerance" if (now.to_i - timestamp).abs > WEBHOOK_TOLERANCE
++
++    expected = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{timestamp}.#{payload}")
++    signatures = signature_header.to_s.split(",").filter_map { |p| p.split("=", 2)[1] if p.start_with?("v1=") }
++    unless signatures.any? { |sig| ActiveSupport::SecurityUtils.secure_compare(sig, expected) }
++      raise SignatureError, "no matching v1 signature"
++    end
++
++    JSON.parse(payload)
++  rescue JSON::ParserError
++    raise SignatureError, "payload is not JSON"
++  end
++
++  private
++
++  def post(path, form, idempotency_key:)
++    raise Error, "STRIPE_SECRET_KEY is not configured" unless configured?
++
++    uri = URI.parse("#{@base_url.chomp('/')}#{path}")
++    request = Net::HTTP::Post.new(uri)
++    request.basic_auth(@secret_key, "")
++    request["Idempotency-Key"] = idempotency_key
++    request.set_form_data(form)
++
++    response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https",
++                               open_timeout: TIMEOUT, read_timeout: TIMEOUT) { |http| http.request(request) }
++    body = JSON.parse(response.body.presence || "{}") rescue {}
++
++    unless response.is_a?(Net::HTTPSuccess)
++      message = body.dig("error", "message") || "HTTP #{response.code}"
++      raise Error.new("Stripe API error: #{message}", status: response.code.to_i)
++    end
++
++    body
++  rescue JSON::ParserError
++    raise Error, "Stripe API returned invalid JSON"
++  rescue Net::OpenTimeout, Net::ReadTimeout, SocketError, SystemCallError, OpenSSL::SSL::SSLError, EOFError => e
++    raise Error, "Stripe API unreachable (#{e.class})"
++  end
++end
+diff --git a/config/routes.rb b/config/routes.rb
+index b4757bd..639184a 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -7,9 +7,12 @@ Rails.application.routes.draw do
+         member do
+           post :approve
+           post :reject
++          post :reimburse
+         end
+       end
+       get "team/expenses_export", to: "team_exports#show", defaults: { format: "csv" }
++      get "team/reimbursements", to: "team_reimbursements#index"
++      post "webhooks/stripe", to: "stripe_webhooks#create"
+     end
+   end
+ end
+diff --git a/db/migrate/20261117000001_add_stripe_account_id_to_members.rb b/db/migrate/20261117000001_add_stripe_account_id_to_members.rb
+new file mode 100644
+index 0000000..a82d269
+--- /dev/null
++++ b/db/migrate/20261117000001_add_stripe_account_id_to_members.rb
+@@ -0,0 +1,6 @@
++class AddStripeAccountIdToMembers < ActiveRecord::Migration[8.1]
++  def change
++    add_column :members, :stripe_account_id, :string
++    add_index :members, :stripe_account_id, unique: true
++  end
++end
+diff --git a/db/migrate/20261117000002_create_reimbursements.rb b/db/migrate/20261117000002_create_reimbursements.rb
+new file mode 100644
+index 0000000..687105c
+--- /dev/null
++++ b/db/migrate/20261117000002_create_reimbursements.rb
+@@ -0,0 +1,18 @@
++class CreateReimbursements < ActiveRecord::Migration[8.1]
++  def change
++    create_table :reimbursements do |t|
++      t.references :team, null: false, foreign_key: true
++      t.references :expense, null: false, foreign_key: true, index: { unique: true }
++      t.integer :amount_cents, null: false
++      t.string :currency, null: false
++      t.string :status, null: false, default: "pending"
++      t.integer :attempts, null: false, default: 1
++      t.string :stripe_transfer_id
++      t.string :failure_reason
++      t.datetime :paid_at
++      t.timestamps
++    end
++    add_index :reimbursements, :status
++    add_index :reimbursements, :stripe_transfer_id, unique: true
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index c10d302..fc51232 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_11_15_000003) do
++ActiveRecord::Schema[8.1].define(version: 2026_11_17_000002) do
+   create_table "expenses", force: :cascade do |t|
+     t.integer "member_id", null: false
+     t.integer "amount_cents", null: false
+@@ -31,11 +31,31 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_15_000003) do
+     t.string "api_token", null: false
+     t.datetime "created_at", null: false
+     t.datetime "updated_at", null: false
++    t.string "stripe_account_id"
+     t.index ["api_token"], name: "index_members_on_api_token", unique: true
+     t.index ["email"], name: "index_members_on_email", unique: true
++    t.index ["stripe_account_id"], name: "index_members_on_stripe_account_id", unique: true
+     t.index ["team_id"], name: "index_members_on_team_id"
+   end
+ 
++  create_table "reimbursements", force: :cascade do |t|
++    t.integer "team_id", null: false
++    t.integer "expense_id", null: false
++    t.integer "amount_cents", null: false
++    t.string "currency", null: false
++    t.string "status", default: "pending", null: false
++    t.integer "attempts", default: 1, null: false
++    t.string "stripe_transfer_id"
++    t.string "failure_reason"
++    t.datetime "paid_at"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["expense_id"], name: "index_reimbursements_on_expense_id", unique: true
++    t.index ["status"], name: "index_reimbursements_on_status"
++    t.index ["stripe_transfer_id"], name: "index_reimbursements_on_stripe_transfer_id", unique: true
++    t.index ["team_id"], name: "index_reimbursements_on_team_id"
++  end
++
+   create_table "teams", force: :cascade do |t|
+     t.string "name", null: false
+     t.datetime "created_at", null: false
+@@ -44,4 +64,6 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_15_000003) do
+ 
+   add_foreign_key "expenses", "members"
+   add_foreign_key "members", "teams"
++  add_foreign_key "reimbursements", "expenses"
++  add_foreign_key "reimbursements", "teams"
+ end
+diff --git a/spec/factories/members.rb b/spec/factories/members.rb
+index d8553f9..fd1a6a7 100644
+--- a/spec/factories/members.rb
++++ b/spec/factories/members.rb
+@@ -5,5 +5,6 @@ FactoryBot.define do
+     role { "member" }
+ 
+     trait(:admin) { role { "admin" } }
++    trait(:stripe) { sequence(:stripe_account_id) { |n| "acct_#{n}" } }
+   end
+ end
+diff --git a/spec/requests/api/v1/expense_reimbursements_spec.rb b/spec/requests/api/v1/expense_reimbursements_spec.rb
+new file mode 100644
+index 0000000..bc36837
+--- /dev/null
++++ b/spec/requests/api/v1/expense_reimbursements_spec.rb
+@@ -0,0 +1,65 @@
++require "rails_helper"
++
++RSpec.describe "POST /api/v1/expenses/:id/reimburse", type: :request do
++  let(:team) { create(:team) }
++  let(:admin) { create(:member, :admin, team: team) }
++  let(:member) { create(:member, :stripe, team: team) }
++  let(:expense) { create(:expense, :approved, member: member) }
++
++  it "lets a team admin pay out an approved expense" do
++    stub_transfer
++
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(admin)
++
++    expect(response).to have_http_status(:accepted)
++    expect(json).to include("expense_id" => expense.id, "member_id" => member.id, "status" => "pending",
++                            "stripe_transfer_id" => "tr_123", "amount_cents" => 1250, "currency" => "EUR")
++  end
++
++  it "forbids regular members, including the owner" do
++    stub_transfer
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(member)
++    expect(response).to have_http_status(:forbidden)
++    expect(WebMock).not_to have_requested(:post, /stripe/)
++  end
++
++  it "404s for admins of another team" do
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(create(:member, :admin))
++    expect(response).to have_http_status(:not_found)
++  end
++
++  it "conflicts for expenses that are not approved" do
++    expense.update!(status: "pending")
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(admin)
++    expect(response).to have_http_status(:conflict)
++  end
++
++  it "reports a missing Stripe account" do
++    member.update!(stripe_account_id: nil)
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(admin)
++    expect(response).to have_http_status(:unprocessable_content)
++    expect(json["error"]).to eq "Member has no Stripe account"
++  end
++
++  it "reports a Stripe rejection as 422 and records it" do
++    stub_transfer(status: 402, response_body: { error: { message: "Insufficient funds" } })
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(admin)
++    expect(response).to have_http_status(:unprocessable_content)
++    expect(Reimbursement.last).to be_failed
++  end
++
++  it "reports an unreachable Stripe as 502 and leaves the reimbursement pending" do
++    stub_transfer(status: 502, response_body: { error: { message: "bad gateway" } })
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(admin)
++    expect(response).to have_http_status(:bad_gateway)
++    expect(Reimbursement.last).to be_pending
++  end
++
++  it "does not let a reimbursed expense be deleted" do
++    stub_transfer
++    post "/api/v1/expenses/#{expense.id}/reimburse", headers: auth_headers(admin)
++    delete "/api/v1/expenses/#{expense.id}", headers: auth_headers(admin)
++    expect(response).to have_http_status(:conflict)
++    expect(Expense.exists?(expense.id)).to be true
++  end
++end
+diff --git a/spec/requests/api/v1/stripe_webhooks_spec.rb b/spec/requests/api/v1/stripe_webhooks_spec.rb
+new file mode 100644
+index 0000000..edf1779
+--- /dev/null
++++ b/spec/requests/api/v1/stripe_webhooks_spec.rb
+@@ -0,0 +1,70 @@
++require "rails_helper"
++
++RSpec.describe "POST /api/v1/webhooks/stripe", type: :request do
++  let(:team) { create(:team) }
++  let(:member) { create(:member, :stripe, team: team) }
++  let(:expense) { create(:expense, :approved, member: member) }
++  let(:reimbursement) do
++    stub_transfer
++    ReimbursementPayer.new(expense).call
++  end
++
++  def deliver(type, object, signature: nil)
++    payload = { id: "evt_#{SecureRandom.hex(4)}", type: type, data: { object: object } }.to_json
++    post "/api/v1/webhooks/stripe", params: payload,
++         headers: { "Content-Type" => "application/json", "Stripe-Signature" => signature || stripe_signature(payload) }
++  end
++
++  it "marks the reimbursement paid on transfer.created" do
++    reimbursement
++    deliver("transfer.created", { id: "tr_123", object: "transfer", metadata: { reimbursement_id: reimbursement.id.to_s } })
++
++    expect(response).to have_http_status(:ok)
++    expect(reimbursement.reload).to be_paid
++    expect(reimbursement.paid_at).to be_present
++  end
++
++  it "matches by reimbursement metadata when the transfer id was not saved yet" do
++    reimbursement.update!(stripe_transfer_id: nil)
++    deliver("transfer.created", { id: "tr_123", object: "transfer", metadata: { reimbursement_id: reimbursement.id.to_s } })
++
++    expect(reimbursement.reload).to be_paid
++    expect(reimbursement.stripe_transfer_id).to eq "tr_123"
++  end
++
++  it "marks the reimbursement failed on transfer.reversed" do
++    reimbursement
++    deliver("transfer.reversed", { id: "tr_123", object: "transfer" })
++
++    expect(reimbursement.reload).to be_failed
++    expect(reimbursement.failure_reason).to eq "transfer reversed by Stripe"
++  end
++
++  it "is idempotent for repeated deliveries" do
++    reimbursement
++    2.times { deliver("transfer.created", { id: "tr_123", object: "transfer" }) }
++    expect(reimbursement.reload).to be_paid
++  end
++
++  it "ignores unrelated events and unknown transfers" do
++    reimbursement
++    deliver("transfer.created", { id: "tr_unknown", object: "transfer" })
++    deliver("charge.succeeded", { id: "ch_1", object: "charge" })
++
++    expect(response).to have_http_status(:ok)
++    expect(reimbursement.reload).to be_pending
++  end
++
++  it "rejects a bad signature without changing anything" do
++    reimbursement
++    deliver("transfer.created", { id: "tr_123", object: "transfer" }, signature: "t=#{Time.current.to_i},v1=deadbeef")
++
++    expect(response).to have_http_status(:bad_request)
++    expect(reimbursement.reload).to be_pending
++  end
++
++  it "rejects requests without a signature" do
++    post "/api/v1/webhooks/stripe", params: "{}", headers: { "Content-Type" => "application/json" }
++    expect(response).to have_http_status(:bad_request)
++  end
++end
+diff --git a/spec/requests/api/v1/team_reimbursements_spec.rb b/spec/requests/api/v1/team_reimbursements_spec.rb
+new file mode 100644
+index 0000000..1723c82
+--- /dev/null
++++ b/spec/requests/api/v1/team_reimbursements_spec.rb
+@@ -0,0 +1,60 @@
++require "rails_helper"
++
++RSpec.describe "GET /api/v1/team/reimbursements", type: :request do
++  let(:team) { create(:team) }
++  let(:admin) { create(:member, :admin, team: team) }
++  let(:member) { create(:member, :stripe, team: team) }
++  let(:url) { "/api/v1/team/reimbursements" }
++
++  def reimburse(expense)
++    stub_transfer(id: "tr_#{SecureRandom.hex(6)}")
++    ReimbursementPayer.new(expense).call
++  end
++
++  it "lists the team's reimbursements with totals per status and currency" do
++    paid = reimburse(create(:expense, :approved, member: member, amount_cents: 1000))
++    paid.update!(status: "paid", paid_at: Time.current)
++    reimburse(create(:expense, :approved, member: member, amount_cents: 500, currency: "USD"))
++    failed = reimburse(create(:expense, :approved, member: member, amount_cents: 300))
++    failed.update!(status: "failed", failure_reason: "nope")
++
++    other_team = create(:member, :stripe)
++    reimburse(create(:expense, :approved, member: other_team, amount_cents: 9999))
++
++    get url, headers: auth_headers(admin)
++
++    expect(response).to have_http_status(:ok)
++    expect(json["reimbursements"].map { |r| r["id"] }).to eq [ paid.id, Reimbursement.find_by(currency: "USD").id, failed.id ]
++    expect(json["totals"]).to contain_exactly(
++      { "status" => "failed", "currency" => "EUR", "count" => 1, "amount_cents" => 300 },
++      { "status" => "paid", "currency" => "EUR", "count" => 1, "amount_cents" => 1000 },
++      { "status" => "pending", "currency" => "USD", "count" => 1, "amount_cents" => 500 }
++    )
++  end
++
++  it "filters by status, with totals over the filtered set" do
++    reimburse(create(:expense, :approved, member: member, amount_cents: 1000))
++    failed = reimburse(create(:expense, :approved, member: member, amount_cents: 300))
++    failed.update!(status: "failed")
++
++    get url, params: { status: "failed" }, headers: auth_headers(admin)
++
++    expect(json["reimbursements"].map { |r| r["id"] }).to eq [ failed.id ]
++    expect(json["totals"]).to eq [ { "status" => "failed", "currency" => "EUR", "count" => 1, "amount_cents" => 300 } ]
++  end
++
++  it "returns empty results for a team without reimbursements" do
++    get url, headers: auth_headers(admin)
++    expect(json).to eq("reimbursements" => [], "totals" => [])
++  end
++
++  it "is admin only" do
++    get url, headers: auth_headers(member)
++    expect(response).to have_http_status(:forbidden)
++  end
++
++  it "requires authentication" do
++    get url
++    expect(response).to have_http_status(:unauthorized)
++  end
++end
+diff --git a/spec/services/reimbursement_payer_spec.rb b/spec/services/reimbursement_payer_spec.rb
+new file mode 100644
+index 0000000..96050ed
+--- /dev/null
++++ b/spec/services/reimbursement_payer_spec.rb
+@@ -0,0 +1,92 @@
++require "rails_helper"
++
++RSpec.describe ReimbursementPayer do
++  let(:team) { create(:team) }
++  let(:member) { create(:member, :stripe, team: team) }
++  let(:expense) { create(:expense, :approved, member: member, amount_cents: 4200, currency: "USD") }
++
++  def pay
++    described_class.new(expense).call
++  end
++
++  it "creates a pending reimbursement and a transfer to the member's account" do
++    stub_transfer
++
++    reimbursement = pay
++
++    expect(reimbursement).to be_pending
++    expect(reimbursement.stripe_transfer_id).to eq "tr_123"
++    expect(reimbursement).to have_attributes(team_id: team.id, amount_cents: 4200, currency: "USD", attempts: 1)
++    expect(WebMock).to have_requested(:post, "https://stripe.test/v1/transfers")
++      .with(body: hash_including("destination" => member.stripe_account_id, "currency" => "usd"))
++  end
++
++  it "refuses expenses that are not approved, without calling Stripe" do
++    expense.update!(status: "pending")
++    expect { pay }.to raise_error(described_class::Error) { |e| expect(e.code).to eq :conflict }
++    expect(WebMock).not_to have_requested(:post, /stripe/)
++  end
++
++  it "refuses members without a Stripe account" do
++    member.update!(stripe_account_id: nil)
++    expect { pay }.to raise_error(described_class::Error) { |e| expect(e.code).to eq :unprocessable }
++    expect(Reimbursement.count).to eq 0
++  end
++
++  it "refuses when Stripe is not configured" do
++    expect { described_class.new(expense, client: StripeClient.new(secret_key: nil)).call }
++      .to raise_error(described_class::Error) { |e| expect(e.code).to eq :unavailable }
++  end
++
++  it "marks the reimbursement failed on a definitive Stripe rejection" do
++    stub_transfer(status: 400, response_body: { error: { message: "No such destination" } })
++
++    expect { pay }.to raise_error(described_class::Error) { |e| expect(e.code).to eq :payment_failed }
++    reimbursement = Reimbursement.last
++    expect(reimbursement).to be_failed
++    expect(reimbursement.failure_reason).to eq "Stripe API error: No such destination"
++  end
++
++  it "leaves the reimbursement pending on an ambiguous failure" do
++    stub_transfer(status: 500, response_body: { error: { message: "boom" } })
++
++    expect { pay }.to raise_error(described_class::Error) { |e| expect(e.code).to eq :bad_gateway }
++    expect(Reimbursement.last).to be_pending
++    expect(Reimbursement.last.stripe_transfer_id).to be_nil
++  end
++
++  it "retries an ambiguous failure with the same idempotency key" do
++    stub_transfer(status: 500, response_body: { error: { message: "boom" } })
++    expect { pay }.to raise_error(described_class::Error)
++
++    stub_transfer
++    expect(pay.stripe_transfer_id).to eq "tr_123"
++    expect(WebMock).to have_requested(:post, "https://stripe.test/v1/transfers")
++      .with(headers: { "Idempotency-Key" => "reimbursement-#{Reimbursement.last.id}-1" }).twice
++  end
++
++  it "retries a failed reimbursement with a new idempotency key" do
++    stub_transfer(status: 400, response_body: { error: { message: "nope" } })
++    expect { pay }.to raise_error(described_class::Error)
++
++    stub_transfer
++    reimbursement = pay
++    expect(reimbursement).to have_attributes(status: "pending", attempts: 2, failure_reason: nil)
++    expect(WebMock).to have_requested(:post, "https://stripe.test/v1/transfers")
++      .with(headers: { "Idempotency-Key" => "reimbursement-#{reimbursement.id}-2" })
++  end
++
++  it "refuses while a transfer is awaiting its webhook" do
++    stub_transfer
++    pay
++    expect { pay }.to raise_error(described_class::Error, /in progress/) { |e| expect(e.code).to eq :conflict }
++    expect(WebMock).to have_requested(:post, "https://stripe.test/v1/transfers").once
++  end
++
++  it "refuses once paid" do
++    stub_transfer
++    pay
++    Reimbursement.last.update!(status: "paid", paid_at: Time.current)
++    expect { pay }.to raise_error(described_class::Error, /already reimbursed/)
++  end
++end
+diff --git a/spec/services/stripe_client_spec.rb b/spec/services/stripe_client_spec.rb
+new file mode 100644
+index 0000000..7851623
+--- /dev/null
++++ b/spec/services/stripe_client_spec.rb
+@@ -0,0 +1,77 @@
++require "rails_helper"
++
++RSpec.describe StripeClient do
++  subject(:client) { described_class.new }
++
++  describe "#create_transfer" do
++    it "posts a form-encoded transfer with auth and idempotency key" do
++      stub = stub_transfer
++      result = client.create_transfer(amount_cents: 1250, currency: "EUR", destination: "acct_1",
++                                      metadata: { reimbursement_id: 7 }, idempotency_key: "key-1")
++
++      expect(result).to include("id" => "tr_123")
++      expect(stub).to have_been_requested.with { |req|
++        req.headers["Authorization"] == "Basic #{Base64.strict_encode64('sk_test_123:')}" &&
++          req.headers["Idempotency-Key"] == "key-1" &&
++          URI.decode_www_form(req.body).to_h == { "amount" => "1250", "currency" => "eur", "destination" => "acct_1",
++                                                  "metadata[reimbursement_id]" => "7" }
++      }
++    end
++
++    it "raises a definitive error on a 4xx response" do
++      stub_transfer(status: 402, response_body: { error: { message: "Insufficient funds" } })
++      expect { client.create_transfer(amount_cents: 1, currency: "EUR", destination: "acct_1", idempotency_key: "k") }
++        .to raise_error(described_class::Error, "Stripe API error: Insufficient funds") { |e| expect(e).to be_definitive }
++    end
++
++    it "raises a non-definitive error on a 5xx response" do
++      stub_transfer(status: 503, response_body: { error: { message: "unavailable" } })
++      expect { client.create_transfer(amount_cents: 1, currency: "EUR", destination: "acct_1", idempotency_key: "k") }
++        .to raise_error(described_class::Error) { |e| expect(e).not_to be_definitive }
++    end
++
++    it "raises a non-definitive error on timeout" do
++      stub_request(:post, "https://stripe.test/v1/transfers").to_timeout
++      expect { client.create_transfer(amount_cents: 1, currency: "EUR", destination: "acct_1", idempotency_key: "k") }
++        .to raise_error(described_class::Error, /unreachable/) { |e| expect(e).not_to be_definitive }
++    end
++
++    it "refuses to call Stripe without a secret key" do
++      expect { described_class.new(secret_key: nil).create_transfer(amount_cents: 1, currency: "EUR", destination: "a", idempotency_key: "k") }
++        .to raise_error(described_class::Error, /not configured/)
++      expect(WebMock).not_to have_requested(:post, /stripe/)
++    end
++  end
++
++  describe ".parse_webhook!" do
++    let(:payload) { { id: "evt_1", type: "transfer.created", data: { object: { id: "tr_1" } } }.to_json }
++
++    it "returns the parsed event for a valid signature" do
++      event = described_class.parse_webhook!(payload: payload, signature_header: stripe_signature(payload))
++      expect(event["id"]).to eq "evt_1"
++    end
++
++    it "rejects a tampered payload" do
++      header = stripe_signature(payload)
++      expect { described_class.parse_webhook!(payload: payload.sub("tr_1", "tr_2"), signature_header: header) }
++        .to raise_error(described_class::SignatureError, /no matching/)
++    end
++
++    it "rejects a signature made with another secret" do
++      header = stripe_signature(payload, secret: "whsec_other")
++      expect { described_class.parse_webhook!(payload: payload, signature_header: header) }
++        .to raise_error(described_class::SignatureError)
++    end
++
++    it "rejects stale timestamps" do
++      header = stripe_signature(payload, timestamp: 1.hour.ago.to_i)
++      expect { described_class.parse_webhook!(payload: payload, signature_header: header) }
++        .to raise_error(described_class::SignatureError, /tolerance/)
++    end
++
++    it "rejects a missing header" do
++      expect { described_class.parse_webhook!(payload: payload, signature_header: nil) }
++        .to raise_error(described_class::SignatureError, /timestamp/)
++    end
++  end
++end
+diff --git a/spec/support/stripe_helpers.rb b/spec/support/stripe_helpers.rb
+new file mode 100644
+index 0000000..25a9fc4
+--- /dev/null
++++ b/spec/support/stripe_helpers.rb
+@@ -0,0 +1,22 @@
++module StripeHelpers
++  STRIPE_WEBHOOK_SECRET = "whsec_test".freeze
++
++  def stripe_signature(payload, timestamp: Time.current.to_i, secret: STRIPE_WEBHOOK_SECRET)
++    "t=#{timestamp},v1=#{OpenSSL::HMAC.hexdigest('SHA256', secret, "#{timestamp}.#{payload}")}"
++  end
++
++  def stub_transfer(id: "tr_123", status: 200, response_body: nil)
++    body = response_body || { id: id, object: "transfer" }
++    stub_request(:post, "https://stripe.test/v1/transfers")
++      .to_return(status: status, body: body.to_json, headers: { "Content-Type" => "application/json" })
++  end
++end
++
++RSpec.configure do |c|
++  c.include StripeHelpers
++  c.before do
++    ENV["STRIPE_SECRET_KEY"] = "sk_test_123"
++    ENV["STRIPE_WEBHOOK_SECRET"] = StripeHelpers::STRIPE_WEBHOOK_SECRET
++    ENV["STRIPE_API_BASE"] = "https://stripe.test"
++  end
++end
