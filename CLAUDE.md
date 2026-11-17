@@ -20,7 +20,7 @@ export PATH=~/.rvm/rubies/ruby-3.4.12/bin:~/.rvm/gems/ruby-3.4.12/bin:$PATH GEM_
 - Measure precision on `../admin` (read-only; never edit it from here): `exe/rubyslop ../admin -f summary`,
   then read the findings. A false positive found there gets fixed and gets a regression example.
 - `exe/rubyslop .` must stay at 0 offenses. That includes the comment policy: write no comments
-  except `# keep:` ones for a non-obvious why or gotcha, and machine instructions.
+  except `# why:` ones that give a non-obvious reason or gotcha, and machine instructions.
 - A correctable rule passes `correction: Correction.new(start_offset:, end_offset:, replacement:)`
   (byte offsets) to `offense`; `--fix` applies them.
 - `sandbox/` is a Rails 8.1 app for trying rules; it is excluded when scanning this repo.

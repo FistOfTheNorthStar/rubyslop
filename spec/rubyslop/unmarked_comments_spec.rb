@@ -15,7 +15,7 @@ RSpec.describe "Comments/Unmarked" do
 
       # Handles user stuff
       class UserService
-        # keep: Menuez-app returns 404 for archived users,
+        # why: Menuez-app returns 404 for archived users,
         # so a missing user is not an error here.
         def find(id)
           # Find the user
@@ -37,7 +37,7 @@ RSpec.describe "Comments/Unmarked" do
       # frozen_string_literal: true
 
       class UserService
-        # keep: Menuez-app returns 404 for archived users,
+        # why: Menuez-app returns 404 for archived users,
         # so a missing user is not an error here.
         def find(id)
           User.find_by(id: id)
@@ -58,8 +58,8 @@ RSpec.describe "Comments/Unmarked" do
   end
 
   it "keeps a marked line and the rest of its block, dropping the labels above it" do
-    source = "# Jobs\n# keep: No jobs yet;\n# Sidekiq stays so one can be added.\ngem \"sidekiq\"\n"
-    expect(fixed_source(source)).to eq "# keep: No jobs yet;\n# Sidekiq stays so one can be added.\ngem \"sidekiq\"\n"
+    source = "# Jobs\n# why: No jobs yet;\n# Sidekiq stays so one can be added.\ngem \"sidekiq\"\n"
+    expect(fixed_source(source)).to eq "# why: No jobs yet;\n# Sidekiq stays so one can be added.\ngem \"sidekiq\"\n"
   end
 
   it "removes =begin/=end blocks" do

@@ -32,7 +32,7 @@ module Rubyslop
         when Prism::LocalVariableReadNode
           assigned_values(definition, Prism::LocalVariableWriteNode, node.name).any? { |value| record_lookup?(value) }
         when Prism::InstanceVariableReadNode
-          # keep: Set in a before_action, usually; give up only if it's ever assigned something other than a lookup.
+          # why: Set in a before_action, usually; give up only if it's ever assigned something other than a lookup.
           assigned_values(file.ast, Prism::InstanceVariableWriteNode, node.name).all? { |value| record_lookup?(value) }
         else
           record_lookup?(node)
@@ -94,7 +94,7 @@ module Rubyslop
       meta id: "Rails/OutdatedIdiom", severity: :warning,
            summary: "Outdated Rails idiom for this Rails version"
 
-      # keep: Old migrations are history; nobody should rewrite them.
+      # why: Old migrations are history; nobody should rewrite them.
       def applies_to?(file) = !file.relative_path.match?(%r{(\A|/)db/migrate/})
 
       def check(file)

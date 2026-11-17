@@ -59,7 +59,7 @@ rules:
   Spec/StubsInternalCode:
     allowed_receivers: ["Rails", "Time"]
   Comments/Unmarked:
-    markers: ["keep:", "why:"]          # default: ["keep:"]
+    markers: ["why:", "note:"]          # default: ["why:"]
     keep_patterns: ['\A#\s*billing:']   # extra machine-read comments to keep
     keep_yard: true                     # keep YARD doc blocks (default: false)
 ```
@@ -68,16 +68,17 @@ rules:
 
 `Comments/Unmarked` lets only two kinds of comment stay:
 
-1. **Marked comments**, which start with `# keep:`. A marker keeps its line and the rest of
+1. **Marked comments**, which start with `# why:`. A marker keeps its line and the rest of
    the block below it. Lines above the marker in the same block, such as a section label, still go:
    ```ruby
    # Jobs                                        <- removed
-   # keep: Menuez-app returns 404 for archived users,
+   # why: Menuez-app returns 404 for archived users,
    # so a missing user is not an error here.     <- kept with the marked line
    ```
-   The marker is deliberately plain. Words like `IMPORTANT:` are how prompts signal urgency, so
-   coding agents reading the code over-weight them. `keep:` only says "don't delete this
-   comment", which is also what an agent editing the file should do with it.
+   The marker names what a surviving comment is for, the reason behind the code, rather than giving
+   an order. Words like `IMPORTANT:` or `keep:` read as instructions, and coding agents reading the
+   code act on them. `why:` doesn't, and a comment that doesn't fit after it (one that says *what*
+   the code does) is one that should go.
 2. **Machine instructions**:
    - magic comments (`frozen_string_literal`, `encoding`, `shareable_constant_value`, …) and shebangs
    - Sorbet sigils
@@ -103,7 +104,7 @@ to the original.
 |---|---|---|
 | `Errors/SwallowedException` | E | `rescue => e` / `rescue nil` whose body only logs or returns a blank value (a `rubocop:disable Style/RescueModifier`-style comment counts as acknowledged) |
 | `Security/HardcodedSecret` | E | Credentials in URLs (`https://user:token@host`, Gemfile git sources too), `?api_key=` values, GitLab/GitHub/Slack/Stripe/AWS token formats, private keys. The message never repeats the secret |
-| `Comments/Unmarked` | W | Any comment not marked `# keep:` and not a machine instruction (fixable) |
+| `Comments/Unmarked` | W | Any comment not marked `# why:` and not a machine instruction (fixable) |
 | `Comments/NarratingComment` | W | `# Find the user by id` above `user = User.find(id)` |
 | `Comments/AiVoice` | W | "in a real app…", "you may want to…", "Updated to use…", Arrange/Act/Assert, emoji |
 | `Placeholder/Value` | W | `"your_api_key_here"`, `https://api.example.com`, `changeme` in shipped code |

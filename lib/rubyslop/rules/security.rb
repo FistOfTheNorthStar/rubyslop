@@ -47,7 +47,7 @@ module Rubyslop
         password = match[:password]
         return real_value?(password) if password && !password.empty?
 
-        # keep: A Sentry DSN carries only a public key that is meant to ship in client code.
+        # why: A Sentry DSN carries only a public key that is meant to ship in client code.
         return false if match[:host].match?(/(\A|\.)sentry\.io\z/)
 
         match[:user].size >= 20 && real_value?(match[:user])

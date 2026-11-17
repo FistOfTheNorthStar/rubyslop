@@ -3,7 +3,7 @@
 module Rubyslop
   SEVERITIES = %i[info warning error].freeze
 
-  # keep: A source edit: replace bytes [start_offset, end_offset) with replacement.
+  # why: Byte ranges rather than line edits, so a trailing comment can be cut without touching the code before it.
   Correction = Data.define(:start_offset, :end_offset, :replacement)
 
   Offense = Data.define(:rule_id, :severity, :message, :path, :line, :column, :end_line, :correction, :fixed) do

@@ -73,7 +73,7 @@ module Rubyslop
       end
     end
 
-    # keep: Diffing from the merge base keeps commits that landed on REF after branching out of the report.
+    # why: Diffing from the merge base keeps commits that landed on REF after branching out of the report.
     def changed_lines(root, ref)
       diff, status = Open3.capture2("git", "-C", root, "diff", "-U0", "--no-color", "--no-ext-diff",
                                     "--relative", "--diff-filter=d", "--merge-base", ref)

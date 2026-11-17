@@ -4,7 +4,7 @@ module Rubyslop
   module AST
     module_function
 
-    # keep: The ancestors array is reused between yields: dup it if you keep it.
+    # why: One ancestors array is reused between yields to avoid allocating per node, so dup it if you keep it.
     def walk(node, ancestors = [], &block)
       return if node.nil?
 

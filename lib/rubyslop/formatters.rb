@@ -128,7 +128,7 @@ module Rubyslop
 
       module_function
 
-      # keep: Fingerprints leave out line numbers so GitLab doesn't report a finding as new when code above it moves.
+      # why: Fingerprints leave out line numbers so GitLab doesn't report a finding as new when code above it moves.
       def render(result, io)
         seen = Hash.new(0)
         issues = result.offenses.reject(&:fixed).map do |offense|

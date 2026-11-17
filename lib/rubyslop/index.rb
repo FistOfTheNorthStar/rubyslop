@@ -26,7 +26,7 @@ module Rubyslop
 
     def methods_of(full) = @classes.fetch(full, {})
 
-    # keep: :unknown when the chain reaches code outside the project (gems, define_method), so callers stay quiet.
+    # why: :unknown, not :missing, past code outside the project (gems, define_method), so rules stay quiet instead of guessing.
     def method_lookup(full, method_name, seen = Set.new)
       return :unknown if full.nil? || @dynamic.include?(full)
       return :missing if seen.include?(full)

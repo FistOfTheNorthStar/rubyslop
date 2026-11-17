@@ -18,7 +18,7 @@ module Rubyslop
     def parse_errors = result.errors
     def lines = @lines ||= source.lines
 
-    # keep: Byte offset where 1-based line `number` starts (source size past the last line).
+    # why: Bytes, not characters, because Prism locations and Corrections are byte offsets.
     def line_offset(number)
       @line_offsets ||= lines.each_with_object([0]) { |line, offsets| offsets << (offsets.last + line.bytesize) }
       @line_offsets.fetch(number - 1, source.bytesize)
