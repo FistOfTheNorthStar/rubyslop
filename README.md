@@ -1,3 +1,5 @@
+<img width="2752" height="1536" alt="Gemini_Generated_Image_q07fglq07fglq07f" src="https://github.com/user-attachments/assets/da92ed91-a983-4aea-9f40-a9cd1d235b0d" />
+
 # rubyslop
 
 Opinionated static analysis for Ruby 3 / Rails 8. It flags code that reads fine but carries no
