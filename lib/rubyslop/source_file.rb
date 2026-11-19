@@ -28,6 +28,19 @@ module Rubyslop
       number >= 1 && number <= lines.size && lines[number - 1].strip.empty?
     end
 
+    SNAKE_WORD = /[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]*[?!]?/
+
+    def code_words
+      @code_words ||= begin
+        code = source.b
+        comments.each do |comment|
+          location = comment.location
+          code[location.start_offset...location.end_offset] = " " * (location.end_offset - location.start_offset)
+        end
+        code.force_encoding(Encoding::UTF_8).scrub.scan(SNAKE_WORD).to_set
+      end
+    end
+
     def code_lines
       lines.count { |line| !line.strip.empty? && !line.lstrip.start_with?("#") }
     end

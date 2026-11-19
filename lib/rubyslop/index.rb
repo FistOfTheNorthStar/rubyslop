@@ -16,7 +16,10 @@ module Rubyslop
       @mixins = Hash.new { |hash, key| hash[key] = [] }
       @dynamic = Set.new
       @config_files = []
+      @words = Set.new
     end
+
+    def word?(word) = @words.include?(word)
 
     attr_reader :config_files
 
@@ -55,6 +58,7 @@ module Rubyslop
     end
 
     def add(file)
+      @words.merge(file.code_words)
       @config_files << file if file.relative_path.match?(%r{(\A|/)config/})
       if file.test_code?
         index_expectation_helpers(file.ast)

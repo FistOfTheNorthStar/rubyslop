@@ -125,7 +125,7 @@ module Rubyslop
     class Unmarked < Rule
       meta id: "Comments/Unmarked", severity: :warning,
            summary: "Comment is neither marked `# why:` nor a machine instruction",
-           supersedes: %w[Comments/NarratingComment Comments/AiVoice]
+           supersedes: %w[Comments/NarratingComment Comments/AiVoice Comments/StaleReference]
 
       DEFAULT_MARKERS = ["why:"].freeze
       MACHINE = [
@@ -217,6 +217,68 @@ module Rubyslop
 
       def reason
         "not marked `# #{markers.first}` and not a machine instruction; delete it, or mark it if it must stay"
+      end
+    end
+
+    class StaleReference < Rule
+      include CommentRule
+
+      meta id: "Comments/StaleReference", severity: :warning,
+           summary: "Comment names an identifier that no longer exists"
+
+      REFERENCE = %r{(?<![\w/.:"'-])[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*[?!]?(?![\w/"'-]|\.\w)}
+
+      def check(file)
+        offenses = []
+        file.comments.each do |comment|
+          next if Unmarked::MACHINE.any? { |pattern| comment.slice.strip.match?(pattern) }
+
+          comment.slice.gsub(%r{\S+://\S+|\S*/\S+}, " ").scan(REFERENCE) do
+            word = Regexp.last_match(0)
+            next if word.include?("__") || known?(word)
+
+            renamed = renamed_to(word, file.code_words) or next
+            offenses << offense(file, comment, "`#{word}` doesn't exist anywhere in the project; it looks like it " \
+                                               "became `#{renamed}`. Update the comment or delete it")
+          end
+        end
+        offenses
+      end
+
+      private
+
+      def known?(word)
+        base = word.delete_suffix("?").delete_suffix("!")
+        [word, base, base.delete_suffix("s")].any? { |candidate| index.word?(candidate) || project.text_word?(candidate) }
+      end
+
+      # why: Only renames count. A comment naming a gem or framework API is absent from the project too, but it
+      # rarely sits next to an identifier that is the same name with a word dropped or a letter or two changed.
+      def renamed_to(word, identifiers)
+        target = word.downcase.delete_suffix("?").delete_suffix("!")
+        parts = target.split("_")
+        identifiers.find do |identifier|
+          candidate = identifier.downcase.delete_suffix("?").delete_suffix("!")
+          next false if candidate == target || candidate.size < 6
+
+          candidate_parts = candidate.split("_")
+          dropped_prefix = parts.size > candidate_parts.size && parts.last(candidate_parts.size) == candidate_parts
+          dropped_prefix || (target.size >= 8 && target.delete_suffix("s") != candidate.delete_suffix("s") &&
+                             distance(target, candidate) <= 2)
+        end
+      end
+
+      def distance(left, right)
+        previous = (0..right.size).to_a
+        left.each_char.with_index(1) do |left_char, row|
+          current = [row]
+          right.each_char.with_index(1) do |right_char, column|
+            current << [previous[column] + 1, current[column - 1] + 1,
+                        previous[column - 1] + (left_char == right_char ? 0 : 1)].min
+          end
+          previous = current
+        end
+        previous.last
       end
     end
 

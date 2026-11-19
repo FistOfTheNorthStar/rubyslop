@@ -27,6 +27,17 @@ module Rubyslop
       end
     end
 
+    TEXT_FILES = ["**/*.{yml,yaml,erb,haml,slim,js,json,sh,toml}", "**/.env*", "**/Dockerfile*", "**/Procfile*"].freeze
+
+    def text_word?(word)
+      @text_words ||= Dir.glob(TEXT_FILES, File::FNM_DOTMATCH, base: root).each_with_object(Set.new) do |path, words|
+        next if config.excluded?(path) || !File.file?(File.join(root, path))
+
+        File.read(File.join(root, path)).scrub.scan(SourceFile::SNAKE_WORD) { words << Regexp.last_match(0) }
+      end
+      @text_words.include?(word)
+    end
+
     def template?(controller, action)
       Dir.glob(File.join(root, "app/views", controller, "#{action}.*")).any?
     end

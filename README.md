@@ -108,6 +108,7 @@ to the original.
 | `Security/HardcodedSecret` | E | Credentials in URLs (`https://user:token@host`, Gemfile git sources too), `?api_key=` values, GitLab/GitHub/Slack/Stripe/AWS token formats, private keys. The message never repeats the secret |
 | `Comments/Unmarked` | W | Any comment not marked `# why:` and not a machine instruction (fixable) |
 | `Comments/NarratingComment` | W | `# Find the user by id` above `user = User.find(id)` |
+| `Comments/StaleReference` | W | A comment naming `LARGE_EXPENSE_THRESHOLD_CENTS` when only `THRESHOLD_CENTS` exists: a snake_case name found nowhere in the project (code or config) that looks like a rename of an identifier in the same file |
 | `Comments/AiVoice` | W | "in a real app…", "you may want to…", "Updated to use…", Arrange/Act/Assert, emoji |
 | `Placeholder/Value` | W | `"your_api_key_here"`, `https://api.example.com`, `changeme` in shipped code |
 | `Placeholder/Unfinished` | W | `# TODO: implement…`; `raise NotImplementedError` in a class nothing subclasses (cross-file) |
@@ -177,9 +178,14 @@ rushed briefs, without knowing rubyslop exists. Apply one with `git apply` insid
 
 No false positives, and the code was otherwise solid: idempotency keys, row locks, signature checks.
 With a clear brief, current agents produce little of the textbook slop. What gets through is spec
-weakness and broad rescues. One miss worth a future rule: a comment naming
-`LARGE_EXPENSE_THRESHOLD_CENTS` above a constant that is actually called `THRESHOLD_CENTS`, i.e. a
-comment that references an identifier which doesn't exist.
+weakness and broad rescues. The one miss was a comment naming `LARGE_EXPENSE_THRESHOLD_CENTS` above
+a constant actually called `THRESHOLD_CENTS`. `Comments/StaleReference` now catches that.
+
+A first version of `Comments/StaleReference` flagged every snake_case name in a comment that appears
+nowhere in the project. It got 46 hits on `../admin`, nearly all legitimate: framework APIs
+(`has_text?`, `javascript_tag`), ENV names like `SMTP__USER_NAME`, commented-out code. Requiring the
+name to look like a rename of an identifier in the same file (a leading word dropped, or 1–2 letters
+changed) brought that to 0 on admin and the sandbox, with the corpus hit still caught.
 
 `sandbox/` is a fresh Rails 8.1 app (SQLite, Solid Queue, RSpec, WebMock) for developing rules
 against. Its expenses API was written by a coding agent from a plain feature brief, without knowing
