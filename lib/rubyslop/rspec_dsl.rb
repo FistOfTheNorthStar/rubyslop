@@ -5,6 +5,7 @@ module Rubyslop
     GROUPS = %i[describe context feature example_group shared_examples shared_examples_for shared_context].freeze
     EXAMPLES = %i[it specify example scenario its].freeze
     HOOKS = %i[before prepend_before append_before].freeze
+    LETS = %i[let let! subject subject!].freeze
     EXPECTATION_TARGETS = %i[expect is_expected are_expected expect_any_instance_of].freeze
     BUILTIN_EXPECTATIONS = %i[expect is_expected are_expected expect_any_instance_of should should_not].freeze
     RUNNERS = %i[to not_to to_not].freeze
@@ -54,6 +55,12 @@ module Rubyslop
 
     def hooks_of(group)
       AST.block_body(group).select { |node| AST.bare_call?(node, *HOOKS) && node.block }
+    end
+
+    def let?(node) = AST.bare_call?(node, *LETS) && node.block.is_a?(Prism::BlockNode)
+
+    def lets_of(group)
+      AST.block_body(group).select { |node| let?(node) }
     end
 
     def mock_setup(node)
