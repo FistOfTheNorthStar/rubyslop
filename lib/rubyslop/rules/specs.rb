@@ -14,6 +14,12 @@ module Rubyslop
       end
 
       def message_list(setup) = setup.messages.map { |message| ".#{message}" }.join(", ")
+
+      def expectation_call?(call)
+        call.receiver.nil? &&
+          (RSpecDSL.builtin_expectation?(call) || call.name.start_with?("expect_") ||
+           index.expectation_helpers.include?(call.name))
+      end
     end
 
     class CannotFail < Rule
@@ -30,12 +36,20 @@ module Rubyslop
       BROAD_TYPES = %w[Object BasicObject Hash Array String Integer Numeric Float Symbol Enumerable
                        ActiveRecord::Base ApplicationRecord ActiveRecord::Relation].freeze
       IDENTITY = %i[eq eql equal be match].freeze
+      RAISE = %i[raise_error raise_exception].freeze
+      ANY_ERROR = %w[StandardError Exception].freeze
+      SIZES = %i[size count length].freeze
+      LITERALS = [Prism::IntegerNode, Prism::FloatNode, Prism::StringNode, Prism::SymbolNode, Prism::TrueNode,
+                  Prism::FalseNode, Prism::NilNode].freeze
+      DANGLING = "`expect(...)` without `.to`: nothing is asserted"
 
       def check(file)
         offenses = []
         each_example(file) do |example, _|
           verdicts = verdicts_for(example)
-          next if verdicts.any? { |kind, _| kind == :strong }
+          dangling = verdicts.select { |kind, _| kind == :dangling }
+          dangling.each { |_, node| offenses << offense(file, node, DANGLING) }
+          next if dangling.any? || verdicts.any? { |kind, _| kind == :strong }
 
           offenses << offense(file, example, message(verdicts))
         end
@@ -48,34 +62,31 @@ module Rubyslop
         verdicts = []
         consumed = Set.new
         AST.each_call(example.block) do |call|
-          if AST.call_named?(call, *RSpecDSL::RUNNERS) && AST.bare_call?(call.receiver, *RSpecDSL::EXPECTATION_TARGETS)
+          if AST.bare_call?(call.receiver, *RSpecDSL::EXPECTATION_TARGETS)
             consumed << call.receiver.location.start_offset
-            verdicts << classify(call)
+            verdicts << (RSpecDSL::RUNNERS.include?(call.name) ? classify(call) : [:strong, call.name])
           elsif expectation_call?(call) && !consumed.include?(call.location.start_offset)
-            verdicts << [:strong, call.name]
+            verdicts << (AST.bare_call?(call, *RSpecDSL::EXPECTATION_TARGETS) ? [:dangling, call] : [:strong, call.name])
           end
         end
         verdicts
       end
 
-      def expectation_call?(call)
-        call.receiver.nil? &&
-          (RSpecDSL.builtin_expectation?(call) || call.name.start_with?("expect_") ||
-           index.expectation_helpers.include?(call.name))
-      end
-
       def classify(runner)
         matcher = AST.args(runner).first
-        return [:strong, nil] unless matcher.is_a?(Prism::CallNode) && matcher.receiver.nil?
-
         negated = runner.name != :to
         expect_call = runner.receiver
         actual = expect_call.name == :expect ? AST.args(expect_call).first : nil
+        return [:weak, "to be >= 0"] if !negated && never_negative?(actual, matcher)
+        return [:strong, nil] unless matcher.is_a?(Prism::CallNode) && matcher.receiver.nil?
+
         expected = AST.args(matcher).first
 
         if !negated && IDENTITY.include?(matcher.name) && actual && expected && AST.source(actual) == AST.source(expected)
           return [:tautology, matcher.name]
         end
+        return [:literal, AST.source(actual)] if literal?(actual) && AST.args(matcher).all? { |argument| literal?(argument) }
+        return [:any_error, matcher.name] if !negated && any_error?(matcher)
 
         weak_list = negated ? WEAK[:negative] : WEAK[:positive]
         return [:strong, matcher.name] unless weak_list.include?(matcher.name)
@@ -90,14 +101,225 @@ module Rubyslop
 
       def predicate?(actual) = actual.is_a?(Prism::CallNode) && actual.name.end_with?("?")
 
+      def literal?(node) = LITERALS.any? { |type| node.is_a?(type) }
+
+      def any_error?(matcher)
+        return false unless RAISE.include?(matcher.name) && matcher.block.nil?
+
+        arguments = AST.args(matcher)
+        arguments.empty? || (arguments.size == 1 && ANY_ERROR.include?(AST.const_name(arguments.first)))
+      end
+
+      def never_negative?(actual, matcher)
+        AST.call_named?(actual, *SIZES) && AST.call_named?(matcher, :>=) && AST.bare_call?(matcher.receiver, :be) &&
+          (zero = AST.args(matcher).first).is_a?(Prism::IntegerNode) && zero.value.zero?
+      end
+
       def message(verdicts)
         if verdicts.empty?
           "Example has no assertion; it passes as long as nothing raises"
         elsif verdicts.any? { |kind, _| kind == :tautology }
           "Example compares a value with itself"
+        elsif (literal = verdicts.find { |kind, _| kind == :literal })
+          "Example asserts on the literal `#{literal.last}`, not on anything the code produced"
+        elsif verdicts.any? { |kind, _| kind == :any_error }
+          "Example only asserts that some error is raised, which a typo's NoMethodError satisfies; name the error class"
         else
           weak = verdicts.map(&:last).uniq.map { |label| "`#{label}`" }.join(", ")
           "Example only asserts #{weak}, which passes for almost any result; assert the actual outcome"
+        end
+      end
+    end
+
+    class AssertionMayNotRun < Rule
+      include SpecRule
+
+      meta id: "Spec/AssertionMayNotRun", severity: :warning,
+           summary: "Every assertion in the example sits where it may never run"
+
+      LOOPS = %i[each each_with_index each_with_object each_pair each_key each_value each_slice each_cons each_entry
+                 find_each map flat_map times].freeze
+      KEEPS_SIZE = %i[keys values each each_with_index with_index map to_a entries sort sort_by reverse zip freeze dup
+                      each_slice each_cons product times].freeze
+      FILLED = %i[create_list build_list build_stubbed_list create_pair build_pair].freeze
+      FAILS = %i[fail raise flunk].freeze
+      STUBS = %i[allow allow_any_instance_of].freeze
+      EXITS = [Prism::NextNode, Prism::ReturnNode, Prism::BreakNode].freeze
+      APPENDS = %i[<< push append concat unshift].freeze
+      SWALLOWING = %w[Exception ExpectationNotMetError].freeze
+      Scope = Data.define(:locals, :lets, :appended)
+      MESSAGES = {
+        rescue: "Every assertion is inside `rescue`, so the example passes when nothing is raised; " \
+                "use `expect { ... }.to raise_error(Class) { |error| ... }`",
+        loop: "Every assertion is inside a loop over `%s`, so the example passes when that is empty; assert its size too",
+        conditional: "Every assertion depends on `%s`, so the example passes when that does not hold",
+        stub: "Every assertion is inside a stub's block, which only runs if the stub is called; assert the call as well",
+        swallowed: "Every assertion is inside a `begin` whose `rescue` also catches the failed expectation"
+      }.freeze
+
+      def check(file)
+        appended = appended_in(file)
+        offenses = []
+        each_example(file) do |example, ancestors|
+          scope = Scope.new(locals: locals_of(example), lets: lets_for(ancestors), appended:)
+          guards = guards_of(example, scope)
+          next if guards.empty? || guards.any?(&:nil?)
+
+          node, kind, subject = guards.first
+          offenses << offense(file, node, format(MESSAGES.fetch(kind), subject&.then { |text| shorten(text) }))
+        end
+        offenses
+      end
+
+      private
+
+      def shorten(text) = text.size > 60 ? "#{text[0, 57]}..." : text
+
+      # why: Groups arrive outermost first, so an inner `let` of the same name wins, as it does in RSpec.
+      def lets_for(ancestors)
+        RSpecDSL.enclosing_groups(ancestors).flat_map { |group| RSpecDSL.lets_of(group) }.each_with_object({}) do |let, lets|
+          name = AST.symbol_value(AST.args(let).first)
+          lets[name] = AST.block_body(let).last if name
+        end
+      end
+
+      # why: `let(:rows) { [] }` filled by `rows << row` in a hook is not an empty collection.
+      def appended_in(file)
+        names = Set.new
+        AST.each_call(file.ast) do |call|
+          next unless APPENDS.include?(call.name)
+
+          receiver = call.receiver
+          names << receiver.name if receiver.is_a?(Prism::LocalVariableReadNode) || AST.bare_call?(receiver, receiver&.name)
+        end
+        names
+      end
+
+      def guards_of(example, scope)
+        exit_guard = early_exit(example)
+        guards = []
+        AST.walk(example.block) do |node, ancestors|
+          next unless node.is_a?(Prism::CallNode) && expectation_call?(node)
+
+          guard = guard_for([*ancestors, node], scope)
+          guard ||= exit_guard if exit_guard && exit_guard.first.location.start_offset < node.location.start_offset
+          guards << guard
+        end
+        guards
+      end
+
+      def locals_of(example)
+        locals = {}
+        AST.walk(example.block) { |node, _| locals[node.name] = node.value if node.is_a?(Prism::LocalVariableWriteNode) }
+        locals
+      end
+
+      def early_exit(example)
+        AST.block_body(example).each do |statement|
+          next unless statement.is_a?(Prism::IfNode) || statement.is_a?(Prism::UnlessNode)
+
+          body = AST.statements(statement.statements)
+          return [statement, :conditional, AST.source(statement.predicate)] if body.size == 1 && EXITS.include?(body.first.class)
+        end
+        nil
+      end
+
+      def guard_for(path, scope)
+        path.each_cons(2) do |parent, child|
+          guard = guard_at(parent, child, path, scope)
+          return guard if guard
+        end
+        nil
+      end
+
+      def guard_at(parent, child, path, scope)
+        case parent
+        when Prism::BeginNode
+          [parent, :swallowed, nil] if child.equal?(parent.statements) && swallows?(parent.rescue_clause)
+        when Prism::RescueNode
+          [parent, :rescue, nil] if child.equal?(parent.statements) && !fails_first?(path, parent)
+        when Prism::IfNode, Prism::UnlessNode
+          [parent, :conditional, AST.source(parent.predicate)] unless child.equal?(parent.predicate) || exhaustive?(parent)
+        when Prism::AndNode, Prism::OrNode
+          [parent, :conditional, AST.source(parent.left)] if child.equal?(parent.right)
+        when Prism::CallNode
+          call_guard(parent, child, scope)
+        end
+      end
+
+      def call_guard(call, child, scope)
+        if child.equal?(call.block) && LOOPS.include?(call.name) && call.receiver && !filled?(call.receiver, scope)
+          [call, :loop, AST.source(call.receiver)]
+        elsif stub_block?(call, child)
+          [call, :stub, nil]
+        end
+      end
+
+      def stub_block?(call, child)
+        return false if child.equal?(call.receiver)
+        return true if RSpecDSL::RUNNERS.include?(call.name) && AST.bare_call?(call.receiver, *STUBS)
+
+        child.equal?(call.block) && AST.bare_call?(RSpecDSL.matcher_chain(call).last, :stub_request)
+      end
+
+      # why: A failed expectation raises an Exception, not a StandardError, so a plain `rescue` lets it through.
+      def swallows?(clause)
+        return false if clause.nil?
+
+        catches = clause.exceptions.any? { |error| SWALLOWING.include?(AST.const_name(error)&.split("::")&.last) }
+        reraises = false
+        AST.each_call(clause.statements) { |call| reraises ||= AST.bare_call?(call, :raise) }
+        (catches && !reraises) || swallows?(clause.subsequent)
+      end
+
+      # why: `begin; call; fail "no error"; rescue => e; expect(e)...` does fail when nothing is raised.
+      def fails_first?(path, rescue_node)
+        begin_node = path.take_while { |node| !node.equal?(rescue_node) }.reverse.find { |node| node.is_a?(Prism::BeginNode) }
+        found = false
+        AST.each_call(begin_node&.statements) { |call| found ||= AST.bare_call?(call, *FAILS) }
+        found
+      end
+
+      def exhaustive?(node)
+        return false unless asserts?(node.statements)
+
+        other = node.is_a?(Prism::IfNode) ? node.subsequent : node.else_clause
+        case other
+        when Prism::ElseNode then asserts?(other.statements)
+        when Prism::IfNode then exhaustive?(other)
+        else false
+        end
+      end
+
+      def asserts?(node)
+        found = false
+        AST.each_call(node) { |call| found ||= expectation_call?(call) }
+        found
+      end
+
+      def filled?(node, scope, depth = 0)
+        return false if depth > 5
+
+        case node
+        when Prism::ArrayNode, Prism::HashNode then node.elements.any?
+        when Prism::RangeNode, Prism::IntegerNode, Prism::ConstantReadNode, Prism::ConstantPathNode then true
+        when Prism::ParenthesesNode then filled?(AST.statements(node.body).last, scope, depth + 1)
+        when Prism::LocalVariableReadNode
+          scope.appended.include?(node.name) || filled?(scope.locals[node.name], scope, depth + 1)
+        when Prism::CallNode then filled_call?(node, scope, depth)
+        else false
+        end
+      end
+
+      def filled_call?(call, scope, depth)
+        if call.receiver.nil?
+          return true if FILLED.include?(call.name)
+
+          call.arguments.nil? && (scope.appended.include?(call.name) || filled?(scope.lets[call.name], scope, depth + 1))
+        elsif call.name == :new && AST.const_name(call.receiver) == "Array"
+          (size = AST.args(call).first).is_a?(Prism::IntegerNode) && size.value.positive?
+        else
+          KEEPS_SIZE.include?(call.name) && filled?(call.receiver, scope, depth + 1)
         end
       end
     end
@@ -186,16 +408,51 @@ module Rubyslop
 
       private
 
+      Stub = Data.define(:receiver, :messages, :kind, :line)
+
       def stubs_for(example, ancestors)
-        hooks = RSpecDSL.enclosing_groups(ancestors).flat_map { |group| RSpecDSL.hooks_of(group) }
-        [example, *hooks].flat_map { |node| collect_stubs(node.block) }
-                         .reject(&:spy_assertion?).select(&:target)
+        groups = RSpecDSL.enclosing_groups(ancestors)
+        lets = groups.flat_map { |group| RSpecDSL.lets_of(group) }
+        scopes = [example, *groups.flat_map { |group| RSpecDSL.hooks_of(group) }]
+        (scopes + lets).flat_map { |node| mock_stubs(node.block) } + let_doubles(lets) +
+          scopes.flat_map { |node| local_doubles(node.block) }
       end
 
-      def collect_stubs(node)
+      def mock_stubs(node)
         stubs = []
-        AST.walk(node) { |child, _| (setup = RSpecDSL.mock_setup(child)) && stubs << setup }
+        AST.walk(node) do |child, _|
+          setup = RSpecDSL.mock_setup(child) or next
+          next if setup.spy_assertion? || setup.target.nil?
+
+          stubs << Stub.new(receiver: AST.source(setup.target), messages: setup.messages, kind: setup.kind,
+                            line: child.location.start_line)
+        end
         stubs
+      end
+
+      # why: Groups arrive outermost first, so an inner `let` of the same name replaces or removes the outer double.
+      def let_doubles(lets)
+        lets.each_with_object({}) do |let, doubles|
+          name = AST.symbol_value(AST.args(let).first) or next
+          stub = double_stub(name, AST.block_body(let).last)
+          stub ? doubles[name] = stub : doubles.delete(name)
+        end.values
+      end
+
+      def local_doubles(node)
+        stubs = []
+        AST.walk(node) do |child, _|
+          stub = child.is_a?(Prism::LocalVariableWriteNode) && double_stub(child.name, child.value)
+          stubs << stub if stub
+        end
+        stubs
+      end
+
+      def double_stub(name, value)
+        return unless AST.bare_call?(value, *RSpecDSL::DOUBLES, :double, :spy)
+
+        messages = AST.keyword_args(value).filter_map { |pair| AST.symbol_value(pair.key) }
+        Stub.new(receiver: name.to_s, messages:, kind: :double, line: value.location.start_line) if messages.any?
       end
 
       def asserted_stub(call, stubs)
@@ -203,7 +460,7 @@ module Rubyslop
 
         actual = AST.args(call.receiver).first
         stub = matching_stub(actual, stubs) or return
-        [:asserted, actual, stub]
+        [stub.kind == :double ? :double : :asserted, actual, stub]
       end
 
       def invoked_mock(call, stubs)
@@ -215,15 +472,15 @@ module Rubyslop
         return unless call.is_a?(Prism::CallNode) && call.receiver
 
         receiver = AST.source(call.receiver)
-        stubs.find { |setup| setup.messages.include?(call.name) && AST.source(setup.target) == receiver }
+        stubs.find { |stub| stub.messages.include?(call.name) && stub.receiver == receiver }
       end
 
       def found_offense(file, call, kind, actual, stub)
-        line = stub.node.location.start_line
-        message = if kind == :asserted
-                    "Asserts `#{AST.source(actual)}`, which this spec stubbed on line #{line}: it tests the stub, not the code"
-                  else
-                    "Calls `#{AST.source(actual)}` directly after mocking it on line #{line}: the mock satisfies itself"
+        source = AST.source(actual)
+        message = case kind
+                  when :asserted then "Asserts `#{source}`, which this spec stubbed on line #{stub.line}: it tests the stub, not the code"
+                  when :double then "Asserts `#{source}`, a value this spec gave the double on line #{stub.line}: it tests the double, not the code"
+                  else "Calls `#{source}` directly after mocking it on line #{stub.line}: the mock satisfies itself"
                   end
         offense(file, call, message)
       end

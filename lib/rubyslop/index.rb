@@ -5,6 +5,7 @@ module Rubyslop
     VISIBILITY_CALLS = %i[private protected public].freeze
     ATTR_CALLS = %i[attr_reader attr_writer attr_accessor].freeze
     MIXIN_CALLS = %i[include extend prepend].freeze
+    SHARED_INCLUDES = %i[it_behaves_like it_should_behave_like include_examples include_context].freeze
 
     def initialize
       @classes = {}
@@ -17,6 +18,14 @@ module Rubyslop
       @dynamic = Set.new
       @config_files = []
       @words = Set.new
+      @shared_names = Set.new
+      @shared_patterns = []
+      @shared_unknown = false
+    end
+
+    # why: One include whose name is computed could be any group, so then nothing is reported as unused.
+    def shared_included?(name)
+      @shared_unknown || @shared_names.include?(name) || @shared_patterns.any? { |pattern| pattern.match?(name) }
     end
 
     def word?(word) = @words.include?(word)
@@ -62,6 +71,7 @@ module Rubyslop
       @config_files << file if file.relative_path.match?(%r{(\A|/)config/})
       if file.test_code?
         index_expectation_helpers(file.ast)
+        index_shared_includes(file.ast)
         scan_mixins(file.ast)
       else
         scan(file.ast, [])
@@ -204,6 +214,24 @@ module Rubyslop
 
         AST.args(call).each { |arg| (name = AST.const_name(arg)) && @mixed_in << name.split("::").last }
       end
+    end
+
+    def index_shared_includes(ast)
+      AST.each_call(ast) do |call|
+        next unless SHARED_INCLUDES.include?(call.name)
+
+        case (name = AST.args(call).first)
+        when Prism::StringNode, Prism::SymbolNode then @shared_names << name.unescaped
+        when Prism::InterpolatedStringNode then @shared_patterns << interpolated_pattern(name)
+        when nil then nil
+        else @shared_unknown = true
+        end
+      end
+    end
+
+    def interpolated_pattern(node)
+      parts = node.parts.map { |part| part.is_a?(Prism::StringNode) ? Regexp.escape(part.unescaped) : ".*" }
+      Regexp.new("\\A#{parts.join}\\z")
     end
 
     def index_expectation_helpers(ast)

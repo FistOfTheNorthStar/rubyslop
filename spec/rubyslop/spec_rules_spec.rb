@@ -70,7 +70,227 @@ RSpec.describe "spec rules" do
     end
   end
 
+  describe "Spec/CannotFail, assertions that only look real" do
+    it "flags an expect without a matcher, any-error checks, literals and sizes that are never negative" do
+      found = spec_offenses("Spec/CannotFail", <<~RUBY)
+        RSpec.describe Converter do
+          it "is valid" do
+            expect(subject.valid?)
+            expect(subject.convert(1)).to eq 2
+          end
+          it "raises" do
+            expect { subject.convert(nil) }.to raise_error
+          end
+          it "raises something" do
+            expect { subject.convert(nil) }.to raise_error(StandardError)
+          end
+          it "is false" do
+            subject.convert(1)
+            expect(false).to be_falsey
+          end
+          it "has rates" do
+            expect(subject.rates.size).to be >= 0
+          end
+        end
+      RUBY
+      expect(found.map { |offense| [offense.line, offense.message] }).to eq [
+        [3, "`expect(...)` without `.to`: nothing is asserted"],
+        [6, "Example only asserts that some error is raised, which a typo's NoMethodError satisfies; name the error class"],
+        [9, "Example only asserts that some error is raised, which a typo's NoMethodError satisfies; name the error class"],
+        [12, "Example asserts on the literal `false`, not on anything the code produced"],
+        [16, "Example only asserts `to be >= 0`, which passes for almost any result; assert the actual outcome"]
+      ]
+    end
+
+    it "accepts named errors, error messages, literals compared with code and real size bounds" do
+      found = spec_offenses("Spec/CannotFail", <<~RUBY)
+        RSpec.describe Converter do
+          it { expect { subject.convert(nil) }.to raise_error(/nil/) }
+          it { expect { subject.convert(nil) }.to raise_error(StandardError, "no amount") }
+          it { expect { subject.convert(nil) }.to raise_error.with_message("no amount") }
+          it { expect { subject.convert(nil) }.to raise_error { |error| expect(error.amount).to be_nil } }
+          it { expect(2).to eq(subject.convert(1)) }
+          it { expect(subject.rates.size).to be >= 1 }
+          it { expect(subject.balance).to be >= 0 }
+        end
+      RUBY
+      expect(found).to eq []
+    end
+  end
+
+  describe "Spec/AssertionMayNotRun" do
+    it "flags examples whose assertions all sit in a rescue, a loop, a condition or a stub block" do
+      found = spec_offenses("Spec/AssertionMayNotRun", <<~RUBY)
+        RSpec.describe Converter do
+          let(:rows) { subject.rows }
+
+          it "reports the amount" do
+            begin
+              subject.convert(nil)
+            rescue ArgumentError => e
+              expect(e.message).to eq "no amount"
+            end
+          end
+          it "converts every row" do
+            rows.each { |row| expect(row.total).to eq 2 }
+          end
+          it "converts the first row" do
+            expect(rows.first.total).to eq 2 if rows.any?
+          end
+          it "converts when there is a rate" do
+            next unless Rate.exists?
+            expect(subject.convert(1)).to eq 2
+          end
+          it "asks for the right currency" do
+            allow(Rate).to receive(:for) { |currency| expect(currency).to eq "EUR" }
+            subject.convert(1)
+          end
+          it "sends the tenant header" do
+            stub_request(:get, "https://example.test").with { |request| expect(request.headers["X-Tenant"]).to eq "a" }
+            subject.fetch
+          end
+          it "converts unless something goes wrong" do
+            begin
+              expect(subject.convert(1)).to eq 2
+            rescue Exception => e
+              warn e.message
+            end
+          end
+        end
+      RUBY
+      expect(found.map { |offense| [offense.line, offense.message[/\A.*?(?=, so|, which|\z)/]] }).to eq [
+        [7, "Every assertion is inside `rescue`"],
+        [12, "Every assertion is inside a loop over `rows`"],
+        [15, "Every assertion depends on `rows.any?`"],
+        [18, "Every assertion depends on `Rate.exists?`"],
+        [22, "Every assertion is inside a stub's block"],
+        [26, "Every assertion is inside a stub's block"],
+        [30, "Every assertion is inside a `begin` whose `rescue` also catches the failed expectation"]
+      ]
+    end
+
+    it "leaves alone loops over known contents, guarded loops, both-branch assertions and mocks that must be called" do
+      found = spec_offenses("Spec/AssertionMayNotRun", <<~RUBY)
+        RSpec.describe Converter do
+          let(:rows) { subject.rows }
+          let(:amounts) { [1, 2] }
+
+          it { [1, 2].each { |amount| expect(subject.convert(amount)).to eq amount * 2 } }
+          it { amounts.each_with_index { |amount, i| expect(subject.convert(amount)).to eq (i + 1) * 2 } }
+          it { Converter::CURRENCIES.each { |currency| expect(subject.rate_for(currency)).to eq 2 } }
+          it { Array.new(2) { |i| i }.each { |amount| expect(subject.convert(amount)).to eq amount * 2 } }
+
+          context "with rows collected by a hook" do
+            let(:rows) { [] }
+            before { rows << subject.rows.first }
+
+            it { rows.each { |row| expect(row.total).to eq 2 } }
+          end
+
+          context "with amounts that an unrelated context empties" do
+            it { amounts.each { |amount| expect(subject.convert(amount)).to eq amount * 2 } }
+
+            context "when there are none" do
+              let(:amounts) { [] }
+
+              it { expect(subject.total(amounts)).to eq 0 }
+            end
+          end
+          it "converts created rows" do
+            created = create_list(:row, 2)
+            created.each { |row| expect(row.total).to eq 2 }
+          end
+          it "converts every row" do
+            expect(rows.size).to eq 2
+            rows.each { |row| expect(row.total).to eq 2 }
+          end
+          it "depends on the platform" do
+            if Rate.exists?
+              expect(subject.convert(1)).to eq 2
+            else
+              expect(subject.convert(1)).to eq 1
+            end
+          end
+          it "fails unless it raises" do
+            begin
+              subject.convert(nil)
+              fail "expected an error"
+            rescue ArgumentError => e
+              expect(e.message).to eq "no amount"
+            end
+          end
+          it "asks for the right currency" do
+            expect(Rate).to receive(:for) { |currency| expect(currency).to eq "EUR" }
+            subject.convert(1)
+          end
+          it "converts, tolerating a flaky rate service" do
+            begin
+              expect(subject.convert(1)).to eq 2
+            rescue Timeout::Error, StandardError
+              retry
+            end
+          end
+          it "adds context to a failure" do
+            begin
+              expect(subject.convert(1)).to eq 2
+            rescue Exception => e
+              raise e, "rate was \#{subject.rate}"
+            end
+          end
+          it "sends the tenant header" do
+            stub = stub_request(:get, "https://example.test").with { |request| expect(request.headers["X-Tenant"]).to eq "a" }
+            subject.fetch
+            expect(stub).to have_been_requested
+          end
+        end
+      RUBY
+      expect(found).to eq []
+    end
+  end
+
   describe "Spec/AssertsStubbedValue" do
+    it "flags asserting what a double was given, and stubs set up in a let" do
+      found = spec_offenses("Spec/AssertsStubbedValue", <<~RUBY)
+        RSpec.describe Converter do
+          let(:rate) { instance_double(Rate, value: 2) }
+          let(:api) { Api.new.tap { |api| allow(api).to receive(:fetch).and_return(3) } }
+
+          it "has a value" do
+            expect(rate.value).to eq 2
+          end
+          it "has a currency" do
+            rate = double("rate", currency: "EUR")
+            expect(rate.currency).to eq "EUR"
+          end
+          it "fetches" do
+            expect(api.fetch).to eq 3
+          end
+        end
+      RUBY
+      expect(found.map(&:message)).to eq [
+        "Asserts `rate.value`, a value this spec gave the double on line 2: it tests the double, not the code",
+        "Asserts `rate.currency`, a value this spec gave the double on line 9: it tests the double, not the code",
+        "Asserts `api.fetch`, which this spec stubbed on line 3: it tests the stub, not the code"
+      ]
+    end
+
+    it "leaves alone doubles the code under test consumes and a let that replaces the double" do
+      found = spec_offenses("Spec/AssertsStubbedValue", <<~RUBY)
+        RSpec.describe Converter do
+          let(:rate) { instance_double(Rate, value: 2) }
+
+          it { expect(Converter.new(rate).convert(3)).to eq 6 }
+
+          context "with a real rate" do
+            let(:rate) { Rate.new(value: 2) }
+
+            it { expect(rate.value).to eq 2 }
+          end
+        end
+      RUBY
+      expect(found).to eq []
+    end
+
     it "flags asserting a stubbed return value, including stubs from a before hook" do
       found = spec_offenses("Spec/AssertsStubbedValue", <<~RUBY)
         RSpec.describe Converter do

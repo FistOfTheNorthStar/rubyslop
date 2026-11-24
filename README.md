@@ -119,9 +119,11 @@ to the original.
 | `Rails/BroadAuthSkip` | E | `skip_before_action :authenticate…` without `only:` and without a comment saying why |
 | `Rails/RouteActionMismatch` | W | Routes to a missing controller or action (e.g. `resources :x` without `only:` when the controller has 3 of the 7 actions); public controller methods no route reaches. Reads `config/routes.rb` statically: namespaces, scopes, concerns, `draw`, `devise_for`; goes quiet on routes it can't read |
 | `Rails/OutdatedIdiom` | W | `Rails.application.secrets`, `update_attributes`, `cache_classes`, `to_s(:db)`, `params.require.permit` on Rails 8 |
-| `Spec/CannotFail` | E | No assertion; only `not_to raise_error` / `be_present` / `be_a(Hash)`; `expect(x).to eq(x)` |
+| `Spec/CannotFail` | E | No assertion; only `not_to raise_error` / `be_present` / `be_a(Hash)`; `expect(x).to eq(x)`; `expect(x)` with no `.to`; `raise_error` with no class (or `StandardError`); `expect(false).to be_falsey`; `expect(list.size).to be >= 0` |
+| `Spec/AssertionMayNotRun` | W | Every assertion of the example sits in a `rescue`, in a loop over a collection that may be empty, behind `if`/`next unless`, in the block of an `allow` or `stub_request` stub, or in a `begin` whose `rescue Exception` swallows the failure |
+| `Spec/NeverRuns` | E | A file of examples under `spec/` whose name is not `*_spec.rb` (cross-file: ignored when `.rspec` sets a pattern); a shared group that nothing includes |
 | `Spec/UnexplainedInvalid` | W | An example that ends with `not_to be_valid` / `raise_error(RecordInvalid)` and never checks `errors`: it passes for any validation failure |
-| `Spec/AssertsStubbedValue` | E | `allow(x).to receive(:y).and_return(1)` then `expect(x.y).to eq 1` |
+| `Spec/AssertsStubbedValue` | E | `allow(x).to receive(:y).and_return(1)` then `expect(x.y).to eq 1`, also when the stub is set up in a `let`; `rate = double(value: 2)` then `expect(rate.value).to eq 2` |
 | `Spec/StubsObjectUnderTest` | E | `allow(subject)`, `allow(described_class)`, `allow_any_instance_of(described_class)` |
 | `Spec/StubsInternalCode` | W | Stubs/doubles of the project's own classes (cross-file); stub HTTP, time, randomness instead |
 | `Spec/TestsMechanics` | W | `receive(:private_method)` (cross-file), `instance_variable_get`, `assigns`, `send(:private)`, `.ordered` |
@@ -164,6 +166,32 @@ New rules on `../admin`:
   when invalidity is the last thing the example asserts.
 - `Rails/RouteActionMismatch` read all 558 routes and found no mismatches. The admin routes are in
   good shape.
+
+Tests that look real but assert nothing (`Spec/AssertionMayNotRun` and the additions to
+`Spec/CannotFail` and `Spec/AssertsStubbedValue`), on `../admin` and on `../app` (3558 files,
+772 spec files):
+
+- `../admin`: 2 findings, loops over a list of locales and of translated states. Real, though
+  low risk.
+- `../app`, first run: 23 findings, 5 of them false positives, all loops over a collection that
+  is visibly filled: `Array.new(5) { create(...) }`, a `let(:x) { [] }` that a `before` hook
+  appends to, and a `let` that an unrelated nested context redefines as `[]`. All fixed, with
+  regression examples.
+- `../app`, after the fixes: 18 findings, every one an example that can pass without asserting.
+  9 loops over a query result or a filtered list, 4 assertions inside an `allow(...) { }` block
+  with nothing checking the stub was called, 4 behind `if result` or `if File.exist?(fixture)`,
+  and 1 example named "raises X" that asserts a bare `raise_error`.
+- The bare `expect(x)`, literal, `be >= 0`, double and `rescue Exception` checks found nothing in
+  either project.
+- `Spec/NeverRuns`: 2 findings on `../admin`, 8 on `../app`, all real. 7 are files of examples
+  under `spec/` named `x.rb`, `x_rspec.rb` or `x.spec.rb` (410 lines of specs that never ran), 3 are
+  shared groups nothing includes.
+- Tried and dropped: a rule for asserting a value the example itself passed to a factory
+  (`create(:x, position: 42)` then `expect(x.position).to eq 42`). Both hits on `../app` were real
+  tests of a callback that would otherwise overwrite the value.
+- Measured, not built: examples whose only assertions are negative (`not_to include(...)`; 23 on
+  `../admin`, 325 on `../app`) or only a status code (22 and 88). Most are ordinary policy and
+  authorization tests.
 
 ### Agent-written corpus
 
