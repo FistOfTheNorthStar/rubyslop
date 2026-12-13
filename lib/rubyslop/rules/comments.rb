@@ -184,7 +184,6 @@ module Rubyslop
         comments.slice_when { |previous, current| current.location.start_line != last_line(previous) + 1 }.to_a
       end
 
-      # why: A marker keeps its line and the rest of the block below it, so a marked paragraph survives whole.
       def block_offenses(file, block)
         return [] if options["keep_yard"] && block.any? { |comment| comment.slice.match?(YARD_TAG) }
 
@@ -252,8 +251,6 @@ module Rubyslop
         [word, base, base.delete_suffix("s")].any? { |candidate| index.word?(candidate) || project.text_word?(candidate) }
       end
 
-      # why: Only renames count. A comment naming a gem or framework API is absent from the project too, but it
-      # rarely sits next to an identifier that is the same name with a word dropped or a letter or two changed.
       def renamed_to(word, identifiers)
         target = word.downcase.delete_suffix("?").delete_suffix("!")
         parts = target.split("_")
@@ -311,7 +308,6 @@ module Rubyslop
         /[\u{1F300}-\u{1FAFF}\u{2705}\u{274C}\u{2728}\u{26A0}\u{2714}\u{2716}]/ => "emoji in a code comment"
       }.freeze
 
-      # why: Step/AAA labels are narration inside a method, but fine as docs on a `def` in a multi-step flow.
       BODY_ONLY = /\A(?:arrange|act|assert|step)\b/i
       DEFINITION = /\A(def|class|module|private|protected|public|attr_\w+|scope|has_\w+|belongs_to)\b/
 
@@ -323,7 +319,6 @@ module Rubyslop
             body = text(comment)
             next if documents_definition && body.match?(BODY_ONLY)
 
-            # why: Patterns anchored at \A only make sense where a sentence starts, not on wrapped lines.
             _, reason = PATTERNS.find do |pattern, _|
               (position.zero? || !pattern.source.start_with?("\\A")) && body.match?(pattern)
             end

@@ -6,7 +6,6 @@ module Rubyslop
       meta id: "Placeholder/Value", severity: :warning, summary: "Placeholder value in shipped code"
 
       PATTERNS = {
-        # why: (?![a-z0-9]) instead of \b: `_` is a word character, and placeholders love snake_case.
         /\A(?:your|my)[_\- ]?(?:api[_\- ]?)?(?:key|token|secret|password|domain|email|url|app|bucket|account)(?![a-z0-9])/i =>
           "credential/config placeholder",
         /(?<![a-z0-9])(?:api[_\- ]?key|token|secret|password)[_\- ]?here(?![a-z0-9])/i => "credential placeholder",

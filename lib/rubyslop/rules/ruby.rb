@@ -10,7 +10,15 @@ module Rubyslop
         new to_s to_a to_h to_i to_f to_sym inspect map select reject filter_map flat_map compact
         where order includes joins all none strip downcase upcase squish split keys values count size length
       ].freeze
+      QUERY_METHODS = %i[where order includes joins all none count].freeze
       CHAIN_LIMIT = 3
+
+      def self.never_nil_call?(call)
+        return false if call.safe_navigation? || !NEVER_NIL.include?(call.name)
+        return call.name == :new || QUERY_METHODS.include?(call.name) if AST.const_name(call.receiver)
+
+        !(call.receiver || call.arguments).nil?
+      end
 
       def check(file)
         offenses = []
@@ -33,11 +41,7 @@ module Rubyslop
         when Prism::StringNode, Prism::InterpolatedStringNode, Prism::ArrayNode, Prism::HashNode,
              Prism::IntegerNode, Prism::SymbolNode then "a literal"
         when Prism::CallNode
-          # why: A bare `order` is probably an association; `x.order(:id)` is the query method.
-          explicit = receiver.receiver || receiver.arguments
-          if explicit && !receiver.safe_navigation? && NEVER_NIL.include?(receiver.name)
-            "the result of `#{receiver.name}`, which never returns nil"
-          end
+          "the result of `#{receiver.name}`, which never returns nil" if self.class.never_nil_call?(receiver)
         end
       end
 
@@ -68,6 +72,111 @@ module Rubyslop
 
       def chain_offense(file, node, _parent)
         offense(file, node, "#{chain_length(node)} `&.` in one chain: decide which of these can actually be nil")
+      end
+    end
+
+    class ImpossibleGuard < Rule
+      meta id: "Ruby/ImpossibleGuard", severity: :warning,
+           summary: "Nil check on a value that was just assigned something that cannot be nil"
+
+      RAISING = %i[find_by! first! last! take! sole find_sole_by create! find_or_create_by!].freeze
+      RECORD_BUILDERS = %i[create find_or_create_by find_or_initialize_by].freeze
+      LITERALS = [Prism::StringNode, Prism::InterpolatedStringNode, Prism::ArrayNode, Prism::HashNode,
+                  Prism::IntegerNode, Prism::FloatNode, Prism::SymbolNode].freeze
+      WRITES = [Prism::LocalVariableWriteNode, Prism::LocalVariableOrWriteNode, Prism::LocalVariableAndWriteNode,
+                Prism::LocalVariableOperatorWriteNode, Prism::LocalVariableTargetNode].freeze
+      CONDITIONALS = [Prism::IfNode, Prism::UnlessNode, Prism::WhileNode, Prism::UntilNode].freeze
+      NIL_PREDICATES = %i[nil? present? blank?].freeze
+
+      def check(file)
+        offenses = []
+        AST.walk(file.ast) do |node, _|
+          offenses.concat(check_statements(file, node.body)) if node.is_a?(Prism::StatementsNode)
+        end
+        offenses.uniq { |found| [found.line, found.column] }
+      end
+
+      private
+
+      def check_statements(file, statements)
+        known = {}
+        statements.flat_map do |statement|
+          written = written_names(statement)
+          known.reject! { |name, _| written.include?(name) }
+          found = known.empty? ? [] : guards(statement, known).map { |node, text| offense(file, node, text) }
+          if statement.is_a?(Prism::LocalVariableWriteNode) && (reason = never_nil(statement.value))
+            known[statement.name] = reason
+          end
+          found
+        end
+      end
+
+      def written_names(statement)
+        names = Set.new
+        AST.walk(statement) { |node, _| names << node.name if WRITES.any? { |type| node.is_a?(type) } }
+        names
+      end
+
+      def never_nil(value)
+        return "a literal" if LITERALS.any? { |type| value.is_a?(type) }
+        return unless value.is_a?(Prism::CallNode) && !value.safe_navigation?
+
+        name = value.name
+        constant = AST.const_name(value.receiver)
+        if raising_finder?(value) then "`#{name}`, which raises instead of returning nil"
+        elsif RECORD_BUILDERS.include?(name) && constant then "`#{constant}.#{name}`, which always returns a record"
+        elsif PointlessSafeNavigation.never_nil_call?(value) then "`#{name}`, which never returns nil"
+        end
+      end
+
+      def raising_finder?(call)
+        return false unless call.receiver
+        return true if RAISING.include?(call.name)
+
+        call.name == :find && call.block.nil? && AST.args(call).any?
+      end
+
+      def guards(statement, known)
+        found = []
+        AST.walk(statement) do |node, _|
+          conditions = []
+          conditions << node.predicate if CONDITIONALS.any? { |type| node.is_a?(type) }
+          conditions << node.left if node.is_a?(Prism::AndNode) || node.is_a?(Prism::OrNode)
+          conditions.each { |condition| truth_tests(condition) { |test| found << describe(test) } }
+          if node.is_a?(Prism::CallNode) && node.safe_navigation? && node.receiver.is_a?(Prism::LocalVariableReadNode)
+            found << [node.call_operator_loc, node.receiver.name, "`&.`"]
+          end
+        end
+        found.filter_map { |node, name, check| known[name] && [node, message(name, check, known[name])] }
+      end
+
+      def describe(test)
+        return [test, test.name, "truthiness check"] if test.is_a?(Prism::LocalVariableReadNode)
+
+        [test, test.receiver.name, "`#{test.name}`"]
+      end
+
+      def truth_tests(condition, &block)
+        case condition
+        when Prism::LocalVariableReadNode then yield condition
+        when Prism::ParenthesesNode then AST.statements(condition.body).each { |inner| truth_tests(inner, &block) }
+        when Prism::AndNode, Prism::OrNode
+          truth_tests(condition.left, &block)
+          truth_tests(condition.right, &block)
+        when Prism::CallNode
+          if condition.name == :! then truth_tests(condition.receiver, &block)
+          elsif nil_predicate?(condition) then yield condition
+          end
+        end
+      end
+
+      def nil_predicate?(call)
+        NIL_PREDICATES.include?(call.name) && call.arguments.nil? && call.receiver.is_a?(Prism::LocalVariableReadNode)
+      end
+
+      def message(name, check, reason)
+        "#{check} on `#{name}`, just assigned from #{reason}: " \
+          "this handles a case that cannot happen. Remove it, or use the call that returns nil if absence is expected"
       end
     end
 

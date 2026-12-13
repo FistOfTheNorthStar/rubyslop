@@ -169,6 +169,7 @@ RSpec.describe "code rules" do
 
     it "leaves receiver-less calls (associations) alone" do
       expect(offenses("Ruby/PointlessSafeNavigation", "order&.timeline || super")).to eq []
+      expect(offenses("Ruby/PointlessSafeNavigation", "IO.select([socket], nil, nil, 5)&.first")).to eq []
     end
   end
 

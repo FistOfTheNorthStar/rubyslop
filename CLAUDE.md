@@ -10,11 +10,17 @@ The shell's default Ruby is 2.7 (RVM). Prefix every Ruby command with:
 export PATH=~/.rvm/rubies/ruby-3.4.12/bin:~/.rvm/gems/ruby-3.4.12/bin:$PATH GEM_HOME=~/.rvm/gems/ruby-3.4.12 GEM_PATH=~/.rvm/gems/ruby-3.4.12:~/.rvm/gems/ruby-3.4.12@global
 ```
 
+## Checks
+
+Run both before calling a change done: `bundle exec rspec` (after `bundle install` in a fresh worktree) and
+`exe/rubyslop .`.
+
 ## Working on rules
 
 - A rule is a `Rubyslop::Rule` subclass in `lib/rubyslop/rules/<group>.rb` with `meta id:, severity:, summary:`,
   optional `applies_to?(file)`, and `check(file)` returning offenses. Cross-file facts come from `index`
-  (`lib/rubyslop/index.rb`); RSpec structure helpers live in `lib/rubyslop/rspec_dsl.rb`.
+  (`lib/rubyslop/index.rb`); RSpec structure helpers live in `lib/rubyslop/rspec_dsl.rb`. `Instructions/*` rules
+  read Markdown (CLAUDE.md, AGENTS.md, `.claude/{rules,skills,agents,commands}`) and include `InstructionRule`.
 - Every rule needs a spec with a flagged case and a "leaves this alone" case (`spec/rubyslop/*_spec.rb`,
   helper `offenses(rule_id, source, path:, others:)`).
 - Measure precision on `../admin` (read-only; never edit it from here): `exe/rubyslop ../admin -f summary`,

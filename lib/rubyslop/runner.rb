@@ -7,7 +7,10 @@ module Rubyslop
   end
 
   class Runner
-    PATTERNS = ["**/*.rb", "**/*.rake", "**/*.gemspec", "**/Gemfile", "**/gems.rb"].freeze
+    # why: The .claude paths are spelled out because a bare .claude/** would descend into .claude/worktrees.
+    PATTERNS = ["**/*.rb", "**/*.rake", "**/*.gemspec", "**/Gemfile", "**/gems.rb",
+                "**/{CLAUDE,CLAUDE.local,AGENTS}.md", ".claude/{CLAUDE,CLAUDE.local}.md",
+                ".claude/{rules,skills,agents,commands}/**/*.md"].freeze
 
     def initialize(root:, targets: [], only: nil, config: nil)
       @root = File.expand_path(root)
@@ -39,7 +42,9 @@ module Rubyslop
     end
 
     def index_file(index, file, errors)
-      if file.parse_errors.any?
+      if file.instructions?
+        nil
+      elsif file.parse_errors.any?
         errors << "#{file.relative_path}: skipped, does not parse (#{file.parse_errors.first.message})"
       else
         index.add(file)
@@ -65,7 +70,7 @@ module Rubyslop
     end
 
     def check_file(file, rules, errors)
-      offenses = rules.select { |rule| rule.applies_to?(file) }.flat_map do |rule|
+      offenses = rules.select { |rule| rule.instructions? == file.instructions? && rule.applies_to?(file) }.flat_map do |rule|
         rule.check(file).reject { |offense| file.disabled?(offense.rule_id, offense.line) }
       rescue StandardError => e
         errors << "#{file.relative_path}: #{rule.class.id} crashed: #{e.class}: #{e.message} (#{e.backtrace&.first})"

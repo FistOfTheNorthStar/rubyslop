@@ -73,7 +73,6 @@ module Rubyslop
       end
     end
 
-    # why: Diffing from the merge base keeps commits that landed on REF after branching out of the report.
     def changed_lines(root, ref)
       diff, status = Open3.capture2("git", "-C", root, "diff", "-U0", "--no-color", "--no-ext-diff",
                                     "--relative", "--diff-filter=d", "--merge-base", ref)
@@ -101,7 +100,8 @@ module Rubyslop
     end
 
     def ruby_path?(path)
-      path.end_with?(".rb", ".rake", ".gemspec") || %w[Gemfile gems.rb].include?(File.basename(path))
+      path.end_with?(".rb", ".rake", ".gemspec") || %w[Gemfile gems.rb].include?(File.basename(path)) ||
+        path.match?(SourceFile::INSTRUCTIONS)
     end
 
     def only_changed_lines(result, changed)

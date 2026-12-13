@@ -175,7 +175,6 @@ module Rubyslop
 
       def shorten(text) = text.size > 60 ? "#{text[0, 57]}..." : text
 
-      # why: Groups arrive outermost first, so an inner `let` of the same name wins, as it does in RSpec.
       def lets_for(ancestors)
         RSpecDSL.enclosing_groups(ancestors).flat_map { |group| RSpecDSL.lets_of(group) }.each_with_object({}) do |let, lets|
           name = AST.symbol_value(AST.args(let).first)
@@ -183,14 +182,14 @@ module Rubyslop
         end
       end
 
-      # why: `let(:rows) { [] }` filled by `rows << row` in a hook is not an empty collection.
       def appended_in(file)
         names = Set.new
         AST.each_call(file.ast) do |call|
           next unless APPENDS.include?(call.name)
 
           receiver = call.receiver
-          names << receiver.name if receiver.is_a?(Prism::LocalVariableReadNode) || AST.bare_call?(receiver, receiver&.name)
+          bare = receiver.is_a?(Prism::CallNode) && receiver.receiver.nil?
+          names << receiver.name if receiver.is_a?(Prism::LocalVariableReadNode) || bare
         end
         names
       end
@@ -262,7 +261,6 @@ module Rubyslop
         child.equal?(call.block) && AST.bare_call?(RSpecDSL.matcher_chain(call).last, :stub_request)
       end
 
-      # why: A failed expectation raises an Exception, not a StandardError, so a plain `rescue` lets it through.
       def swallows?(clause)
         return false if clause.nil?
 
@@ -272,7 +270,6 @@ module Rubyslop
         (catches && !reraises) || swallows?(clause.subsequent)
       end
 
-      # why: `begin; call; fail "no error"; rescue => e; expect(e)...` does fail when nothing is raised.
       def fails_first?(path, rescue_node)
         begin_node = path.take_while { |node| !node.equal?(rescue_node) }.reverse.find { |node| node.is_a?(Prism::BeginNode) }
         found = false
@@ -430,7 +427,6 @@ module Rubyslop
         stubs
       end
 
-      # why: Groups arrive outermost first, so an inner `let` of the same name replaces or removes the outer double.
       def let_doubles(lets)
         lets.each_with_object({}) do |let, doubles|
           name = AST.symbol_value(AST.args(let).first) or next
