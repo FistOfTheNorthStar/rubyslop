@@ -23,7 +23,6 @@ module Rubyslop
       @shared_unknown = false
     end
 
-    # why: One include whose name is computed could be any group, so then nothing is reported as unused.
     def shared_included?(name)
       @shared_unknown || @shared_names.include?(name) || @shared_patterns.any? { |pattern| pattern.match?(name) }
     end
@@ -38,7 +37,6 @@ module Rubyslop
 
     def methods_of(full) = @classes.fetch(full, {})
 
-    # why: :unknown, not :missing, past code outside the project (gems, define_method), so rules stay quiet instead of guessing.
     def method_lookup(full, method_name, seen = Set.new)
       return :unknown if full.nil? || @dynamic.include?(full)
       return :missing if seen.include?(full)

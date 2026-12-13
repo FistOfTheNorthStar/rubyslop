@@ -51,7 +51,6 @@ module Rubyslop
         offenses
       end
 
-      # why: A second argument is metadata, which makes RSpec include the group by itself wherever the metadata matches.
       def shared_name(call)
         return unless SHARED.include?(call.name) && RSpecDSL.group?(call) && AST.args(call).size == 1 && examples?(call)
 

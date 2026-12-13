@@ -5,7 +5,6 @@ module Rubyslop
     class << self
       attr_reader :id, :severity, :summary, :supersedes
 
-      # why: A rule that deletes lines makes other rules' findings on them moot; supersedes names those rules.
       def meta(id:, severity:, summary:, supersedes: [])
         @id = id
         @severity = severity
@@ -23,6 +22,8 @@ module Rubyslop
     end
 
     def applies_to?(_file) = true
+
+    def instructions? = false
 
     def check(file)
       raise NotImplementedError, "#{self.class} must implement #check(#{file.class})"

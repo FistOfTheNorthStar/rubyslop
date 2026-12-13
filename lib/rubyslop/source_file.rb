@@ -12,13 +12,16 @@ module Rubyslop
       @source = source || File.read(path)
     end
 
-    def result = @result ||= Prism.parse(source, filepath: path)
+    INSTRUCTIONS = %r{(\A|/)(CLAUDE(\.local)?|AGENTS)\.md\z|(\A|/)\.claude/(rules|skills|agents|commands)/.+\.md\z}
+
+    def instructions? = relative_path.match?(INSTRUCTIONS)
+
+    def result = @result ||= Prism.parse(instructions? ? "" : source, filepath: path)
     def ast = result.value
     def comments = result.comments
     def parse_errors = result.errors
     def lines = @lines ||= source.lines
 
-    # why: Bytes, not characters, because Prism locations and Corrections are byte offsets.
     def line_offset(number)
       @line_offsets ||= lines.each_with_object([0]) { |line, offsets| offsets << (offsets.last + line.bytesize) }
       @line_offsets.fetch(number - 1, source.bytesize)
@@ -42,6 +45,8 @@ module Rubyslop
     end
 
     def code_lines
+      return 0 if instructions?
+
       lines.count { |line| !line.strip.empty? && !line.lstrip.start_with?("#") }
     end
 
@@ -63,11 +68,17 @@ module Rubyslop
     private
 
     def disables
-      @disables ||= comments.each_with_object({}) do |comment, map|
-        match = DISABLE_PATTERN.match(comment.slice) or next
-        line = comment.location.start_line + (match[:next] ? 1 : 0)
+      @disables ||= directives.each_with_object({}) do |(text, number), map|
+        match = DISABLE_PATTERN.match(text) or next
+        line = number + (match[:next] ? 1 : 0)
         (map[line] ||= []).concat(match[:rules].split(/[,\s]+/).reject(&:empty?))
       end
+    end
+
+    def directives
+      return lines.each_with_index.map { |line, index| [line, index + 1] } if instructions?
+
+      comments.map { |comment| [comment.slice, comment.location.start_line] }
     end
   end
 end

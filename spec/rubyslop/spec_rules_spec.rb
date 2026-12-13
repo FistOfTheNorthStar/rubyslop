@@ -183,6 +183,7 @@ RSpec.describe "spec rules" do
           context "with rows collected by a hook" do
             let(:rows) { [] }
             before { rows << subject.rows.first }
+            before { audit_log.concat([] << rows.size) }
 
             it { rows.each { |row| expect(row.total).to eq 2 } }
           end

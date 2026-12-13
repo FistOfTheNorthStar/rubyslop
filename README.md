@@ -31,7 +31,8 @@ Exit code: 1 when an offense reaches `--fail-level` (default `error`), 2 on usag
 `--changed REF` diffs the working tree against the merge base with REF and reports only offenses on
 changed lines, plus everything in untracked files. Commits that landed on REF after you branched
 don't show up, and neither does old code you didn't touch. `--all-lines` reports every offense in
-the changed files instead. Besides `*.rb`, rubyslop reads `Gemfile`, `*.gemspec` and `*.rake`.
+the changed files instead. Besides `*.rb`, rubyslop reads `Gemfile`, `*.gemspec` and `*.rake`, and the
+agent instruction files: `CLAUDE.md`, `AGENTS.md` and `.claude/{rules,skills,agents,commands}/**/*.md`.
 
 In GitLab CI:
 
@@ -113,6 +114,7 @@ to the original.
 | `Placeholder/Value` | W | `"your_api_key_here"`, `https://api.example.com`, `changeme` in shipped code |
 | `Placeholder/Unfinished` | W | `# TODO: implement…`; `raise NotImplementedError` in a class nothing subclasses (cross-file) |
 | `Ruby/PointlessSafeNavigation` | W | `self&.`, `Model.where(...)&.`, `x && x&.y`, chains of 3+ `&.` |
+| `Ruby/ImpossibleGuard` | W | `user = User.find(id)` then `return unless user`; `rows = x.compact` then `rows&.map`: a nil check, `&.` or `\|\| fallback` on a local just assigned from `new`, a raising finder (`find`, `find_by!`, `create!`), a collection method or a literal, with no reassignment in between |
 | `Ruby/BooleanComparison` | I | `user.admin? == true` |
 | `Structure/HollowService` | W | Service class whose only method is a one-expression `call` |
 | `Rails/RenderWholeRecord` | W | `render json: @user`: every column becomes public API |
@@ -127,6 +129,21 @@ to the original.
 | `Spec/StubsObjectUnderTest` | E | `allow(subject)`, `allow(described_class)`, `allow_any_instance_of(described_class)` |
 | `Spec/StubsInternalCode` | W | Stubs/doubles of the project's own classes (cross-file); stub HTTP, time, randomness instead |
 | `Spec/TestsMechanics` | W | `receive(:private_method)` (cross-file), `instance_variable_get`, `assigns`, `send(:private)`, `.ordered` |
+| `Instructions/Shouting` | W | `IMPORTANT:`, `MUST`, `NEVER`, a sentence in capitals or `!!` in an instruction file (code spans and fences are skipped) |
+| `Instructions/StallPrompt` | W | "keep going", "don't be lazy", "loop until done" in an instruction file |
+| `Instructions/TooLong` | I | `CLAUDE.md` / `AGENTS.md` over 200 lines (`max_lines`) |
+| `Instructions/NoCheckCommand` | I | A root `CLAUDE.md` / `AGENTS.md` with no test, lint or build command in a code span |
+
+### Instruction files
+
+The `Instructions/*` rules read the Markdown that steers coding agents, and follow Claude Code's
+[best practices](https://code.claude.com/docs/en/best-practices): emphasis makes an agent over-apply
+a rule, "keep going" lines cause over-work where a pass/fail command would not, a long file buries
+its rules, and without a command to run the agent stops when the work looks done.
+`Ruby/ImpossibleGuard` comes from the same page, which names "tests for cases that can't happen"
+and extra layers as what piles up when every review finding gets fixed.
+
+Suppress a line in Markdown with `<!-- rubyslop:disable-next-line Instructions/Shouting -->`.
 
 ## Measuring
 
@@ -192,6 +209,27 @@ Tests that look real but assert nothing (`Spec/AssertionMayNotRun` and the addit
 - Measured, not built: examples whose only assertions are negative (`not_to include(...)`; 23 on
   `../admin`, 325 on `../app`) or only a status code (22 and 88). Most are ordinary policy and
   authorization tests.
+
+`Ruby/ImpossibleGuard` and the `Instructions/*` rules were measured on other local projects, since
+`../admin` and `../app` were not on the machine (951 Ruby files in two codebases, and the
+instruction files of eight projects):
+
+- `Ruby/ImpossibleGuard`, first run: 5 findings, 4 false. `IO.select` and `GC.compact` share a
+  name with collection methods but do return nil, and `p g.nil?` prints the answer without
+  branching on it. Constants now count only for `new` and query methods, and `nil?` counts only
+  inside a condition. The same fix removed that false positive from `Ruby/PointlessSafeNavigation`.
+  What remains is real: `x = list.flat_map { }.compact` followed by `x&.map!`.
+- `Instructions/*`, first run: 3 findings, 1 false: `EN, NL, FR, DE, …` read as a shouted
+  sentence, so a run of capitals now has to be separated by spaces alone. The other two stand:
+  a 1419-line `CLAUDE.md`, and one that names no command to check the work.
+- This repo's own `CLAUDE.md` was the fourth: it never named `bundle exec rspec`. It does now.
+
+Whether a `# why:` comment says something the code doesn't is a judgment no rule here makes, so it
+was tested blind (`.claude/skills/comment-audit`): a fresh agent read `lib/` and `spec/` with every
+comment stripped and was asked, at each of the 28 places a comment had been, what was non-obvious
+there. It stated the fact of 26 of them, mostly citing the spec that pins the behaviour; those
+comments are gone. The two it missed stay. It also found a crash in `Spec/AssertionMayNotRun` on
+`[] << x`, now fixed.
 
 ### Agent-written corpus
 
