@@ -10,6 +10,8 @@ module Rubyslop
       db/schema.rb db/*_schema.rb sandbox/**
     ].freeze
 
+    GLOB = File::FNM_PATHNAME | File::FNM_EXTGLOB
+
     attr_reader :data
 
     def self.load(root)
@@ -22,13 +24,7 @@ module Rubyslop
     end
 
     def excluded?(relative_path)
-      exclude_patterns.any? do |pattern|
-        if pattern.end_with?("/**")
-          relative_path.start_with?(pattern.delete_suffix("**"))
-        else
-          File.fnmatch?(pattern, relative_path, File::FNM_PATHNAME | File::FNM_EXTGLOB)
-        end
-      end
+      exclude_patterns.any? { |pattern| matches?(pattern, relative_path) }
     end
 
     def rule_options(rule_id)
@@ -44,6 +40,18 @@ module Rubyslop
     end
 
     private
+
+    def matches?(pattern, relative_path)
+      prefix = pattern.end_with?("/**") && pattern.delete_suffix("**")
+      if !prefix
+        File.fnmatch?(pattern, relative_path, GLOB)
+      elsif prefix.match?(/[*?\[{]/)
+        # why: With FNM_PATHNAME a trailing ** stops at the next slash, so nested files need the extra /*.
+        File.fnmatch?("#{pattern}/*", relative_path, GLOB | File::FNM_DOTMATCH)
+      else
+        relative_path.start_with?(prefix)
+      end
+    end
 
     def exclude_patterns
       @exclude_patterns ||= DEFAULT_EXCLUDE + Array(data["exclude"])

@@ -37,12 +37,18 @@ module Rubyslop
       def never_nil_reason(receiver)
         case receiver
         when Prism::SelfNode then "self"
-        when Prism::ConstantReadNode, Prism::ConstantPathNode then "a constant (#{receiver.slice})"
+        when Prism::ConstantReadNode, Prism::ConstantPathNode then "a constant (#{receiver.slice})" if class_like?(receiver)
         when Prism::StringNode, Prism::InterpolatedStringNode, Prism::ArrayNode, Prism::HashNode,
              Prism::IntegerNode, Prism::SymbolNode then "a literal"
         when Prism::CallNode
           "the result of `#{receiver.name}`, which never returns nil" if self.class.never_nil_call?(receiver)
         end
+      end
+
+      # why: REDIS = ENV["REDIS_URL"] && Client.new can hold nil; a CamelCase name is a class or module.
+      def class_like?(constant)
+        name = AST.const_name(constant)
+        !name.split("::").last.match?(/\A[A-Z][A-Z0-9_]*\z/) || index.project_constant?(name)
       end
 
       def already_checked_reason(node, parent)

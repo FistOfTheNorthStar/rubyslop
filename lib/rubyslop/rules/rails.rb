@@ -7,6 +7,7 @@ module Rubyslop
            summary: "Renders a whole record as JSON; every attribute becomes public API"
 
       FINDERS = %i[find find_by find_by! first last all where order includes limit take].freeze
+      IVAR_WRITES = [Prism::InstanceVariableWriteNode, Prism::InstanceVariableOrWriteNode].freeze
 
       def applies_to?(file) = file.controller?
 
@@ -30,17 +31,18 @@ module Rubyslop
       def whole_record?(node, definition, file)
         case node
         when Prism::LocalVariableReadNode
-          assigned_values(definition, Prism::LocalVariableWriteNode, node.name).any? { |value| record_lookup?(value) }
+          assigned_values(definition, [Prism::LocalVariableWriteNode], node.name).any? { |value| record_lookup?(value) }
         when Prism::InstanceVariableReadNode
-          assigned_values(file.ast, Prism::InstanceVariableWriteNode, node.name).all? { |value| record_lookup?(value) }
+          values = assigned_values(file.ast, IVAR_WRITES, node.name)
+          values.any? && values.all? { |value| record_lookup?(value) }
         else
           record_lookup?(node)
         end
       end
 
-      def assigned_values(scope, write_class, name)
+      def assigned_values(scope, write_classes, name)
         values = []
-        AST.walk(scope) { |node, _| values << node.value if node.is_a?(write_class) && node.name == name }
+        AST.walk(scope) { |node, _| values << node.value if write_classes.include?(node.class) && node.name == name }
         values
       end
 
@@ -122,8 +124,10 @@ module Rubyslop
         when :cache_classes=
           "`config.cache_classes` is deprecated since Rails 7.1; use `config.enable_reloading`" if receiver == "config"
         when :to_s
-          format = AST.symbol_value(AST.args(call).first)
-          "`to_s(:#{format})` was removed in Rails 7.1; use `to_fs(:#{format})`" if format
+          # why: A string argument is a BigDecimal notation such as to_s("F"), not a Rails format name.
+          format = AST.args(call).first
+          "`to_s(:#{format.unescaped})` was removed in Rails 7.1; use `to_fs(:#{format.unescaped})`" if
+            format.is_a?(Prism::SymbolNode)
         when :permit
           strong_params_message(call)
         end

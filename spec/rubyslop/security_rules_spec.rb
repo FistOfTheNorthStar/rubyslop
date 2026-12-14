@@ -17,6 +17,16 @@ RSpec.describe "Security/HardcodedSecret" do
     expect(found.first.message).to include("bundle config")
   end
 
+  it "flags a password in a URL without a user name" do
+    found = offenses("Security/HardcodedSecret", <<~RUBY, path: "config/initializers/redis.rb")
+      REDIS_URL = "redis://:Sup3rS3cretPassw0rd@cache.internal.net:6379/0"
+      LOCAL = "redis://:devpassword@localhost:6379/0"
+      BARE = "redis://@cache.internal.net:6379/0"
+    RUBY
+    expect(found.map { |offense| [offense.line, offense.message[/\A.*? is written/]] })
+      .to eq [[1, "Credential in URL for cache.internal.net is written"]]
+  end
+
   it "accepts interpolated, placeholder, local and test credentials" do
     found = offenses("Security/HardcodedSecret", <<~'RUBY', path: "config/initializers/clients.rb")
       url = "https://#{ENV.fetch('USER')}:#{ENV.fetch('TOKEN')}@gitlab.com/x.git"

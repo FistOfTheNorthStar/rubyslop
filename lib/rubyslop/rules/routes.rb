@@ -98,12 +98,19 @@ module Rubyslop
 
       def controller_class(controller) = "#{controller.split('/').map { |part| camelize(part) }.join('::')}Controller"
 
-      def camelize(word) = word.split("_").map(&:capitalize).join
+      def acronyms = project.routes.acronyms
+
+      def camelize(word) = word.split("_").map { |part| acronyms[part] || part.capitalize }.join
 
       def underscore(name)
         name.split("::").map do |part|
+          part = part.gsub(acronym_pattern) { "#{'_' if $1}#{$2.downcase}" } if acronyms.any?
           part.gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
         end.join("/")
+      end
+
+      def acronym_pattern
+        @acronym_pattern ||= /(?:(?<=([A-Za-z\d]))|\b)(#{Regexp.union(acronyms.values).source})(?=\b|[^a-z])/
       end
 
       Location = Data.define(:start_line, :start_column)

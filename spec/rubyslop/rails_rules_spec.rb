@@ -21,6 +21,31 @@ RSpec.describe "Rails rules" do
       expect(lines_of(found)).to eq [3, 6, 8]
     end
 
+    it "flags a memoized record" do
+      found = offenses("Rails/RenderWholeRecord", <<~RUBY, path: controller)
+        class UsersController < ApplicationController
+          def show
+            @user ||= User.find(params[:id])
+            render json: @user
+          end
+        end
+      RUBY
+      expect(lines_of(found)).to eq [4]
+    end
+
+    it "leaves instance variables alone when it cannot see a record being assigned" do
+      found = offenses("Rails/RenderWholeRecord", <<~RUBY, path: controller)
+        class UsersController < ApplicationController
+          def stats
+            @stats ||= compute
+            render json: @stats
+          end
+          def index = render(json: @things)
+        end
+      RUBY
+      expect(found).to eq []
+    end
+
     it "accepts hashes and serialized output" do
       found = offenses("Rails/RenderWholeRecord", <<~RUBY, path: controller)
         class UsersController < ApplicationController
@@ -59,6 +84,11 @@ RSpec.describe "Rails rules" do
         Time.current.to_s(:db)
       RUBY
       expect(lines_of(found)).to eq [1, 2, 3, 4]
+    end
+
+    it "leaves to_s with a string or radix argument alone" do
+      found = offenses("Rails/OutdatedIdiom", %(amount.to_s("F")\ncount.to_s(2)\n), path: controller)
+      expect(found).to eq []
     end
 
     it "only suggests params.expect on Rails 8" do

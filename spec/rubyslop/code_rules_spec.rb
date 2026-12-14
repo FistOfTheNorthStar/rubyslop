@@ -166,6 +166,19 @@ RSpec.describe "code rules" do
       expect(lines_of(found)).to eq [1, 2]
     end
 
+    it "flags a placeholder written with spaces" do
+      expect(lines_of(offenses("Placeholder/Value", %(PASSWORD = "your password"\nKEY = "YOUR API KEY"\n)))).to eq [1, 2]
+    end
+
+    it "leaves sentences that start like a placeholder alone" do
+      found = offenses("Placeholder/Value", <<~RUBY)
+        redirect_to root_path, notice: "Your password has been reset"
+        flash[:notice] = "Your account was created."
+        message = "Your email is confirmed"
+      RUBY
+      expect(found).to eq []
+    end
+
     it "allows placeholders in specs" do
       found = offenses("Placeholder/Value", 'let(:email) { "a@example.com" }', path: "spec/models/user_spec.rb")
       expect(found).to eq []
@@ -201,6 +214,21 @@ RSpec.describe "code rules" do
         a&.b&.c&.d
       RUBY
       expect(lines_of(found)).to eq [1, 2, 3, 4]
+    end
+
+    it "flags &. on a class or module, whatever its name looks like" do
+      found = offenses("Ruby/PointlessSafeNavigation", "User&.first\nAPI&.get(1)\n",
+                       others: { "lib/api.rb" => "module API\n  def self.get(id) = id\nend\n" })
+      expect(lines_of(found)).to eq [1, 2]
+    end
+
+    it "leaves a constant that may hold nil alone" do
+      found = offenses("Ruby/PointlessSafeNavigation", <<~RUBY)
+        REDIS = ENV["REDIS_URL"] ? Client.new : nil
+        REDIS&.get("a")
+        Settings::CACHE&.clear
+      RUBY
+      expect(found).to eq []
     end
 
     it "leaves receiver-less calls (associations) alone" do
