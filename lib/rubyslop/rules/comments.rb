@@ -234,7 +234,7 @@ module Rubyslop
 
           comment.slice.gsub(%r{\S+://\S+|\S*/\S+}, " ").scan(REFERENCE) do
             word = Regexp.last_match(0)
-            next if word.include?("__") || known?(word)
+            next if word.include?("__") || Regexp.last_match.pre_match.match?(/\bdef\s+(?:self\.)?\z/) || known?(word)
 
             renamed = renamed_to(word, file.code_words) or next
             offenses << offense(file, comment, "`#{word}` doesn't exist anywhere in the project; it looks like it " \
@@ -246,9 +246,19 @@ module Rubyslop
 
       private
 
+      DEVISE_HELPERS = [/\Acurrent_(\w+)\z/, /\Aauthenticate_(\w+)!\z/, /\A(\w+)_signed_in\?\z/, /\A(\w+)_session\z/].freeze
+
       def known?(word)
         base = word.delete_suffix("?").delete_suffix("!")
-        [word, base, base.delete_suffix("s")].any? { |candidate| index.word?(candidate) || project.text_word?(candidate) }
+        [word, base, base.delete_suffix("s")].any? { |candidate| exists?(candidate) } || devise_helper?(word)
+      end
+
+      def exists?(word) = index.word?(word) || project.text_word?(word)
+
+      def devise_helper?(word)
+        return false unless index.word?("devise_for")
+
+        DEVISE_HELPERS.any? { |pattern| (scope = word[pattern, 1]) && exists?(scope) }
       end
 
       def renamed_to(word, identifiers)

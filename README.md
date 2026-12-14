@@ -266,6 +266,11 @@ nowhere in the project. It got 46 hits on `../admin`, nearly all legitimate: fra
 (`has_text?`, `javascript_tag`), ENV names like `SMTP__USER_NAME`, commented-out code. Requiring the
 name to look like a rename of an identifier in the same file (a leading word dropped, or 1–2 letters
 changed) brought that to 0 on admin and the sandbox, with the corpus hit still caught.
+On `../app` it found 6: 3 real (`apply_comparision_offset` for `apply_comparison_offset`, and two
+more), plus `current_v2_user`, which Devise generates for the `v2_user` scope, and two method
+names in commented-out `# def …` lines. A name right after `def` is now skipped, and with
+`devise_for` in the project `current_X`, `authenticate_X!`, `X_signed_in?` and `X_session` count
+as existing when `X` does: 6 -> 3.
 
 `sandbox/` is a fresh Rails 8.1 app (SQLite, Solid Queue, RSpec, WebMock) for developing rules
 against. Its expenses API was written by a coding agent from a plain feature brief, without knowing
