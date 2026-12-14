@@ -25,6 +25,24 @@ RSpec.describe "Spec/UnexplainedInvalid" do
     expect(lines_of(found)).to eq [3, 7, 11, 15]
   end
 
+  it "leaves a plain class with its own valid? alone, but not a model" do
+    others = {
+      "lib/url.rb" => "class Url\n  def initialize(value) = @value = value\n  def valid? = !@value.empty?\nend\n",
+      "app/models/expense.rb" => "class Expense < ApplicationRecord\n  validates :amount, presence: true\nend\n"
+    }
+    url = offenses("Spec/UnexplainedInvalid", <<~RUBY, path: "spec/lib/url_spec.rb", others:)
+      RSpec.describe Url do
+        it { expect(described_class.new("").valid?).to be false }
+      end
+    RUBY
+    expense = offenses("Spec/UnexplainedInvalid", <<~RUBY, path: "spec/models/expense_spec.rb", others:)
+      RSpec.describe Expense do
+        it { expect(build(:expense, amount: nil)).not_to be_valid }
+      end
+    RUBY
+    expect([url.size, expense.size]).to eq [0, 1]
+  end
+
   it "accepts examples that check which error was raised" do
     found = offenses("Spec/UnexplainedInvalid", <<~RUBY, path: "spec/models/expense_spec.rb")
       RSpec.describe Expense do
