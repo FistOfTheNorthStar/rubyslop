@@ -23,7 +23,8 @@ module Rubyslop
       @routes ||= begin
         application = index.config_file("config/application.rb")
         api_only = application && application.source.match?(/^\s*config\.api_only\s*=\s*true/)
-        Routes.new(index.config_files.select { |file| file.relative_path.match?(%r{config/routes(\.rb|/)}) }, api_only:)
+        Routes.new(index.config_files.select { |file| file.relative_path.match?(%r{config/routes(\.rb|/)}) }, api_only:,
+                   inflections: index.config_file("config/initializers/inflections.rb"))
       end
     end
 

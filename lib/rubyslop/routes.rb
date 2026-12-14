@@ -9,20 +9,27 @@ module Rubyslop
     RESOURCE_ACTIONS = %w[create new edit show update destroy].freeze
     PASSTHROUGH = %i[constraints defaults authenticate authenticated unauthenticated devise_scope as_json].freeze
     IGNORED = %i[mount require direct resolve draw_routes].freeze
+    UNCOUNTABLE = %w[equipment information rice money species series fish sheep jeans police].freeze
 
     Context = Data.define(:modules, :controller, :resource)
 
     attr_reader :routes, :external_controllers
 
-    def initialize(files, api_only: false)
+    def initialize(files, api_only: false, inflections: nil)
       @files = files
       @api_only = api_only
+      @uncountable = Set.new(UNCOUNTABLE)
+      @irregular = {}
+      read_inflections(inflections) if inflections
       @routes = []
       @external_controllers = Set.new
       @concerns = {}
       @complete = true
       main = files.find { |file| file.relative_path.end_with?("config/routes.rb") }
-      evaluate_body(draw_block(main.ast), Context.new(modules: [], controller: nil, resource: nil), main) if main
+      [main, *files.sort_by(&:relative_path)].compact.uniq.each do |file|
+        body = draw_block(file.ast) or next
+        evaluate_body(body, Context.new(modules: [], controller: nil, resource: nil), file)
+      end
     end
 
     def any? = !@routes.empty?
@@ -252,10 +259,34 @@ module Rubyslop
       nil
     end
 
+    def read_inflections(file)
+      AST.each_call(file.ast) do |call|
+        words = AST.args(call).flat_map { |arg| inflection_words(arg) }
+        case call.name
+        when :uncountable then @uncountable.merge(words)
+        when :irregular then @irregular[words[0]] = words[1] if words.size == 2
+        end
+      end
+    end
+
+    def inflection_words(node)
+      case node
+      when Prism::ArrayNode then node.elements.flat_map { |element| inflection_words(element) }
+      when Prism::StringNode, Prism::SymbolNode then [node.unescaped]
+      else []
+      end
+    end
+
     def pluralize(word)
+      return word if @uncountable.include?(word)
+
+      singular, plural = @irregular.find { |from, _| word.end_with?(from) }
+      return "#{word.delete_suffix(singular)}#{plural}" if singular
+
       case word
-      when /[^aeiou]y\z/ then "#{word[0..-2]}ies"
-      when /(s|x|z|ch|sh)\z/ then "#{word}es"
+      when /(alias|status|x|ch|ss|sh)\z/ then "#{word}es"
+      when /s\z/ then word
+      when /([^aeiouy]|qu)y\z/ then "#{word[0..-2]}ies"
       else "#{word}s"
       end
     end
