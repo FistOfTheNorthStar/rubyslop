@@ -17,7 +17,7 @@ module Rubyslop
         return false if call.safe_navigation? || !NEVER_NIL.include?(call.name)
         return call.name == :new || QUERY_METHODS.include?(call.name) if AST.const_name(call.receiver)
 
-        !(call.receiver || call.arguments).nil?
+        !call.receiver.nil?
       end
 
       def check(file)
@@ -87,6 +87,9 @@ module Rubyslop
                 Prism::LocalVariableOperatorWriteNode, Prism::LocalVariableTargetNode].freeze
       CONDITIONALS = [Prism::IfNode, Prism::UnlessNode, Prism::WhileNode, Prism::UntilNode].freeze
       NIL_PREDICATES = %i[nil? present? blank?].freeze
+      EMPTINESS_PREDICATES = %i[present? blank?].freeze
+      COLLECTION_CLASSES = %w[Array Hash Set String].freeze
+      Source = Data.define(:reason, :never_blank)
 
       def check(file)
         offenses = []
@@ -104,8 +107,8 @@ module Rubyslop
           written = written_names(statement)
           known.reject! { |name, _| written.include?(name) }
           found = known.empty? ? [] : guards(statement, known).map { |node, text| offense(file, node, text) }
-          if statement.is_a?(Prism::LocalVariableWriteNode) && (reason = never_nil(statement.value))
-            known[statement.name] = reason
+          if statement.is_a?(Prism::LocalVariableWriteNode) && (source = never_nil(statement.value))
+            known[statement.name] = source
           end
           found
         end
@@ -118,14 +121,25 @@ module Rubyslop
       end
 
       def never_nil(value)
-        return "a literal" if LITERALS.any? { |type| value.is_a?(type) }
+        return Source.new("a literal", filled_literal?(value)) if LITERALS.any? { |type| value.is_a?(type) }
         return unless value.is_a?(Prism::CallNode) && !value.safe_navigation?
 
         name = value.name
         constant = AST.const_name(value.receiver)
-        if raising_finder?(value) then "`#{name}`, which raises instead of returning nil"
-        elsif RECORD_BUILDERS.include?(name) && constant then "`#{constant}.#{name}`, which always returns a record"
-        elsif PointlessSafeNavigation.never_nil_call?(value) then "`#{name}`, which never returns nil"
+        if raising_finder?(value) then Source.new("`#{name}`, which raises instead of returning nil", true)
+        elsif RECORD_BUILDERS.include?(name) && constant
+          Source.new("`#{constant}.#{name}`, which always returns a record", true)
+        elsif PointlessSafeNavigation.never_nil_call?(value)
+          Source.new("`#{name}`, which never returns nil", name == :new && !COLLECTION_CLASSES.include?(constant))
+        end
+      end
+
+      def filled_literal?(node)
+        case node
+        when Prism::StringNode then node.unescaped.scrub.match?(/\S/)
+        when Prism::ArrayNode then node.elements.any?
+        when Prism::HashNode then node.elements.any?
+        else !node.is_a?(Prism::InterpolatedStringNode)
         end
       end
 
@@ -133,7 +147,18 @@ module Rubyslop
         return false unless call.receiver
         return true if RAISING.include?(call.name)
 
-        call.name == :find && call.block.nil? && AST.args(call).any?
+        call.name == :find && call.block.nil? && AST.args(call).any? && !custom_find?(call.receiver)
+      end
+
+      def custom_find?(receiver)
+        constant = AST.const_name(receiver)
+        return project_finders.any? unless constant
+
+        project_finders.include?(index.resolve(constant))
+      end
+
+      def project_finders
+        @project_finders ||= index.classes.select { |owner| index.methods_of(owner).key?(:find) }
       end
 
       def guards(statement, known)
@@ -147,8 +172,15 @@ module Rubyslop
             found << [node.call_operator_loc, node.receiver.name, "`&.`"]
           end
         end
-        found.filter_map { |node, name, check| known[name] && [node, message(name, check, known[name])] }
+        found.filter_map do |node, name, check|
+          source = known[name] or next
+          next if emptiness_check?(node) && !source.never_blank
+
+          [node, message(name, check, source.reason)]
+        end
       end
+
+      def emptiness_check?(node) = node.is_a?(Prism::CallNode) && EMPTINESS_PREDICATES.include?(node.name)
 
       def describe(test)
         return [test, test.name, "truthiness check"] if test.is_a?(Prism::LocalVariableReadNode)
