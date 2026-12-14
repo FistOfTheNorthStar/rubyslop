@@ -2,6 +2,7 @@
 
 require "prism"
 require "set"
+require "find"
 
 module Rubyslop
   class Error < StandardError; end
