@@ -114,7 +114,7 @@ to the original.
 | `Placeholder/Value` | W | `"your_api_key_here"`, `https://api.example.com`, `changeme` in shipped code |
 | `Placeholder/Unfinished` | W | `# TODO: implement…`; `raise NotImplementedError` in a class nothing subclasses (cross-file) |
 | `Ruby/PointlessSafeNavigation` | W | `self&.`, `Model.where(...)&.`, `x && x&.y`, chains of 3+ `&.` |
-| `Ruby/ImpossibleGuard` | W | `user = User.find(id)` then `return unless user`; `rows = x.compact` then `rows&.map`: a nil check, `&.` or `\|\| fallback` on a local just assigned from `new`, a raising finder (`find`, `find_by!`, `create!`), a collection method or a literal, with no reassignment in between |
+| `Ruby/ImpossibleGuard` | W | `user = User.find(id)` then `return unless user`; `rows = x.compact` then `rows&.map`: a nil check, `&.` or `\|\| fallback` on a local just assigned from `new`, a raising finder (`find`, `find_by!`, `create!`), a collection method or a literal, with no reassignment in between. `blank?`/`present?` count only on a record or a non-empty literal, since a collection or string can be empty |
 | `Ruby/BooleanComparison` | I | `user.admin? == true` |
 | `Structure/HollowService` | W | Service class whose only method is a one-expression `call` |
 | `Rails/RenderWholeRecord` | W | `render json: @user`: every column becomes public API |
@@ -240,6 +240,12 @@ instruction files of eight projects):
   handler that already reports to Sentry. Those are now left alone: 72 -> 50, no real one lost.
   Not exempted, though suggested: `x = JSON.parse(raw) rescue nil` with a nil check later. The
   rule's answer there is still to rescue `JSON::ParserError`.
+- `Ruby/ImpossibleGuard` on `../app`: 51 findings, 41 false. Most (36) were `blank?`/`present?`
+  after `compact`, `strip`, `where` or `[]`, which rule out nil but not empty. The rest were
+  `Font.find`-style class methods the project defines itself, which return nil, and a bare
+  `split(uri)` call to the project's own method, taken for `String#split`. After the fixes: 9
+  findings, the 9 that were real (`Order.find` then `return if order.blank?`, `compact` then
+  `return unless list`). The admin finding, an instance `find` on a project class, went too.
 - `Instructions/*`, first run: 3 findings, 1 false: `EN, NL, FR, DE, …` read as a shouted
   sentence, so a run of capitals now has to be separated by spaces alone. The other two stand:
   a 1419-line `CLAUDE.md`, and one that names no command to check the work.

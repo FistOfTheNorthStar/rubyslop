@@ -17,7 +17,7 @@ RSpec.describe "Ruby/ImpossibleGuard" do
     expect(found.first.message).to include("`find`, which raises")
   end
 
-  it "flags `if x`, `x || fallback` and `x.present? &&` on a fresh object or collection" do
+  it "flags `if x` and `x || fallback` on a fresh object or collection, not an emptiness check on a query" do
     found = offenses("Ruby/ImpossibleGuard", <<~RUBY)
       client = Client.new(token)
       if client
@@ -28,7 +28,7 @@ RSpec.describe "Ruby/ImpossibleGuard" do
       names = list.map(&:name)
       names || []
     RUBY
-    expect(lines_of(found)).to eq [2, 6, 8]
+    expect(lines_of(found)).to eq [2, 8]
   end
 
   it "leaves values that can be nil alone" do
@@ -45,6 +45,43 @@ RSpec.describe "Ruby/ImpossibleGuard" do
       end
     RUBY
     expect(found).to eq []
+  end
+
+  it "leaves emptiness checks, project finders and bare project calls alone" do
+    font = "class Font\n  def self.find(name) = name.empty? ? nil : new\nend\n"
+    found = offenses("Ruby/ImpossibleGuard", <<~RUBY, others: { "app/models/font.rb" => font })
+      def first_tag(tags, raw, uri)
+        names = tags.map(&:name).compact
+        return if names.blank?
+        value = raw.to_s.strip
+        return if value.blank?
+        rows = Order.where(state: "x")
+        return rows.first if rows.present?
+        list = []
+        return if list.blank?
+        font = Font.find(raw)
+        return unless font.present?
+        data = split(uri)
+        return if data.nil?
+        match = Font.new.find(raw)
+        return match if match.present?
+      end
+    RUBY
+    expect(found).to be_empty
+  end
+
+  it "still flags emptiness checks on records and filled literals" do
+    found = offenses("Ruby/ImpossibleGuard", <<~RUBY)
+      def perform(order_id)
+        order = Order.find(order_id)
+        return if order.blank?
+        states = %w[paid shipped]
+        states.first if states.present?
+        names = list.map(&:name)
+        return if names.nil?
+      end
+    RUBY
+    expect(lines_of(found)).to eq [3, 5, 7]
   end
 
   it "stops trusting a variable once anything reassigns it" do
