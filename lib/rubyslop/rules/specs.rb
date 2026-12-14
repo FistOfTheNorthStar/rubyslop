@@ -530,10 +530,10 @@ module Rubyslop
         allowed = options.fetch("allowed_receivers", [])
         offenses = []
         AST.walk(file.ast) do |node, ancestors|
-          name, verb = stubbed_constant(node)
+          name, verb, constant = stubbed_constant(node)
           next unless name
           next if allowed.include?(name) || name == RSpecDSL.described_class(ancestors)
-          next unless index.project_constant?(name)
+          next unless index.project_constant?(name, AST.top_level?(constant) ? [] : AST.nesting(ancestors))
 
           offenses << offense(file, node, "#{verb.call(name)} from this project; #{ADVICE}")
         end
@@ -546,19 +546,20 @@ module Rubyslop
         if (setup = RSpecDSL.mock_setup(node))
           return if setup.spy_assertion?
 
-          name = target_constant(setup.target)
-          [name, ->(n) { "Stubs #{n}#{message_list(setup)}" }] if name
+          constant = target_constant(setup.target)
+          name = AST.const_name(constant)
+          [name, ->(n) { "Stubs #{n}#{message_list(setup)}" }, constant] if name
         elsif AST.bare_call?(node, *RSpecDSL::DOUBLES)
           argument = AST.args(node).first
           name = AST.const_name(argument) || (argument.is_a?(Prism::StringNode) ? argument.unescaped : nil)
-          [name, ->(n) { "Replaces #{n} with `#{node.name}`" }] if name
+          [name, ->(n) { "Replaces #{n} with `#{node.name}`" }, argument] if name
         end
       end
 
       def target_constant(target)
         case target
-        when Prism::ConstantReadNode, Prism::ConstantPathNode then AST.const_name(target)
-        when Prism::CallNode then AST.const_name(target.receiver) if target.name == :new
+        when Prism::ConstantReadNode, Prism::ConstantPathNode then target
+        when Prism::CallNode then target.receiver if target.name == :new
         end
       end
     end

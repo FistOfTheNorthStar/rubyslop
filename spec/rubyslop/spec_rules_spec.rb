@@ -360,6 +360,28 @@ RSpec.describe "spec rules" do
       expect(lines_of(found)).to eq [3, 4]
     end
 
+    it "resolves constants the way Ruby does from where they are written" do
+      importer = <<~RUBY
+        module Importers
+          class Logger < ::Logger; end
+          class Feed; end
+        end
+      RUBY
+      found = offenses("Spec/StubsInternalCode", <<~RUBY, path: spec_path, others: app_code.merge("lib/importers.rb" => importer))
+        RSpec.describe Converter do
+          it { instance_spy(Logger) }
+          it { allow(Importers::Logger).to receive(:new) }
+        end
+        module Importers
+          RSpec.describe Feed do
+            it { instance_double(Logger) }
+            it { allow(::Logger).to receive(:new) }
+          end
+        end
+      RUBY
+      expect(lines_of(found)).to eq [3, 7]
+    end
+
     it "honours allowed_receivers" do
       found = spec_offenses("Spec/StubsInternalCode", "allow(Rate).to receive(:current)",
                             options: { "allowed_receivers" => ["Rate"] })

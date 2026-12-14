@@ -29,6 +29,20 @@ module Rubyslop
       end
     end
 
+    def top_level?(node)
+      node = node.parent while node.is_a?(Prism::ConstantPathNode) && node.parent
+      node.is_a?(Prism::ConstantPathNode)
+    end
+
+    def nesting(ancestors)
+      ancestors.each_with_object([]) do |node, names|
+        next unless node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+
+        local = const_name(node.constant_path) or next
+        names << [names.last, local].compact.join("::")
+      end
+    end
+
     def symbol_value(node)
       case node
       when Prism::SymbolNode, Prism::StringNode then node.unescaped.to_sym
