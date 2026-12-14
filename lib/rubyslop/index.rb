@@ -76,8 +76,9 @@ module Rubyslop
       end
     end
 
-    def resolve(name)
+    def resolve(name, nesting = nil)
       return nil if name.nil?
+      return lexical(name, nesting) if nesting
 
       name = name.delete_prefix("::")
       return name if @classes.key?(name)
@@ -85,7 +86,7 @@ module Rubyslop
       @by_short_name[name.split("::").last].find { |full| full.end_with?("::#{name}") }
     end
 
-    def project_constant?(name) = !resolve(name).nil?
+    def project_constant?(name, nesting = nil) = !resolve(name, nesting).nil?
 
     def private_method?(owner, method_name)
       full = resolve(owner)
@@ -103,6 +104,15 @@ module Rubyslop
     private
 
     FRAMEWORK_BASES = %w[ActionController::Base ActionController::API ActionController::Metal].freeze
+
+    def lexical(name, nesting)
+      candidates = if name.start_with?("::")
+                     [name.delete_prefix("::")]
+                   else
+                     [*nesting.reverse.map { |scope| "#{scope}::#{name}" }, name]
+                   end
+      candidates.find { |full| @classes.key?(full) }
+    end
 
     def superclass_lookup(full, method_name, seen)
       superclass = @superclasses[full] or return :missing
