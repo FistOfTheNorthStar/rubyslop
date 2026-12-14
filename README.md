@@ -119,7 +119,7 @@ to the original.
 | `Structure/HollowService` | W | Service class whose only method is a one-expression `call` |
 | `Rails/RenderWholeRecord` | W | `render json: @user`: every column becomes public API |
 | `Rails/BroadAuthSkip` | E | `skip_before_action :authenticate…` without `only:` and without a comment saying why |
-| `Rails/RouteActionMismatch` | W | Routes to a missing controller or action (e.g. `resources :x` without `only:` when the controller has 3 of the 7 actions); public controller methods no route reaches. Reads `config/routes.rb` statically: namespaces, scopes, concerns, `draw`, `devise_for`; goes quiet on routes it can't read |
+| `Rails/RouteActionMismatch` | W | Routes to a missing controller or action (e.g. `resources :x` without `only:` when the controller has 3 of the 7 actions); public controller methods no route reaches. Reads `config/routes.rb` and route files that call `routes.draw` themselves statically: namespaces, scopes, concerns, `draw`, `devise_for`, the app's `inflect.uncountable`/`irregular`; goes quiet on routes it can't read |
 | `Rails/OutdatedIdiom` | W | `Rails.application.secrets`, `update_attributes`, `cache_classes`, `to_s(:db)`, `params.require.permit` on Rails 8 |
 | `Spec/CannotFail` | E | No assertion; only `not_to raise_error` / `be_present` / `be_a(Hash)`; `expect(x).to eq(x)`; `expect(x)` with no `.to`; `raise_error` with no class (or `StandardError`); `expect(false).to be_falsey`; `expect(list.size).to be >= 0` |
 | `Spec/AssertionMayNotRun` | W | Every assertion of the example sits in a `rescue`, in a loop over a collection that may be empty, behind `if`/`next unless`, in the block of an `allow` or `stub_request` stub, or in a `begin` whose `rescue Exception` swallows the failure |
@@ -183,6 +183,15 @@ New rules on `../admin`:
   when invalidity is the last thing the example asserts.
 - `Rails/RouteActionMismatch` read all 558 routes and found no mismatches. The admin routes are in
   good shape.
+- On `../app`, `Rails/RouteActionMismatch` first reported 231 controllers no route reached. Its routes
+  live in `config/routes/**/*.rb` files that `config/application.rb` adds to the route paths, each
+  calling `routes.draw` itself, and the rule only read `config/routes.rb`. Reading those files left
+  89 findings, 3 of them false: `resource :feedback` where the app declares `feedback` uncountable,
+  and `resource :preferences` pluralized to `preferenceses`. With the app's inflections and Rails'
+  plural rules, 86 remain. All 9 routes to a missing controller are real (7 controllers; 3 of the
+  routes come from `resources :x, :api_queryable`, which Rails reads as a second resource, not a
+  concern), and so was every missing action in a sample of the other 77: actions that exist only in
+  the V1 twin, or nowhere.
 
 Tests that look real but assert nothing (`Spec/AssertionMayNotRun` and the additions to
 `Spec/CannotFail` and `Spec/AssertsStubbedValue`), on `../admin` and on `../app` (3558 files,
