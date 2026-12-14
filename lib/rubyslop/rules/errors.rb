@@ -10,16 +10,26 @@ module Rubyslop
       LOG_METHODS = %i[debug info warn error fatal unknown].freeze
       PRINT_METHODS = %i[puts warn p pp print].freeze
       ACKNOWLEDGED = %r{rubocop:disable\s+.*(Style/RescueModifier|Style/RescueStandardError|Lint/SuppressedException|Lint/RescueException)}
+      CONDITIONALS = [Prism::IfNode, Prism::UnlessNode, Prism::WhileNode, Prism::UntilNode].freeze
+      TRANSPARENT = [Prism::ParenthesesNode, Prism::StatementsNode, Prism::LocalVariableWriteNode].freeze
+      COMPARISONS = %i[== != !].freeze
+      REPORTERS = %i[capture_exception capture_message notify].freeze
+
+      def applies_to?(file) = !file.test_code?
 
       def check(file)
         offenses = []
-        AST.walk(file.ast) do |node, _|
+        AST.walk(file.ast) do |node, ancestors|
+          next if inside_handled_failure?(node, ancestors)
+
           case node
           when Prism::RescueNode
             next if acknowledged?(file, node.location.start_line)
 
             offenses << offense(file, node, message_for(node)) if broad?(node) && silent_body?(node.statements)
           when Prism::RescueModifierNode
+            next if tested?(node, ancestors)
+
             if silent?(node.rescue_expression) && !acknowledged?(file, node.keyword_loc.start_line)
               offenses << offense(file, node.keyword_loc,
                                   "`rescue #{AST.source(node.rescue_expression)}` modifier hides every StandardError")
@@ -35,6 +45,36 @@ module Rubyslop
         file.comments.any? do |comment|
           [line, line - 1].include?(comment.location.start_line) && comment.slice.match?(ACKNOWLEDGED)
         end
+      end
+
+      def tested?(node, ancestors)
+        parent = ancestors.reverse.find { |ancestor| !TRANSPARENT.any? { |type| ancestor.is_a?(type) } }
+        case parent
+        when *CONDITIONALS then within?(node, parent.predicate)
+        when Prism::CallNode then COMPARISONS.include?(parent.name)
+        else false
+        end
+      end
+
+      # why: Cleanup inside a handler that already reports, retries or re-raises can't hide the failure.
+      def inside_handled_failure?(node, ancestors)
+        ancestors.grep(Prism::RescueNode).any? do |handler|
+          next false unless within?(node, handler.statements)
+
+          found = false
+          AST.walk(handler.statements) { |inner, _| found ||= reports?(inner) }
+          found
+        end
+      end
+
+      def within?(node, container)
+        !container.nil? && container.location.start_offset <= node.location.start_offset &&
+          node.location.end_offset <= container.location.end_offset
+      end
+
+      def reports?(node)
+        node.is_a?(Prism::RetryNode) ||
+          (node.is_a?(Prism::CallNode) && (AST.bare_call?(node, :raise) || REPORTERS.include?(node.name)))
       end
 
       def message_for(node)
