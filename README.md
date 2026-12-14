@@ -186,6 +186,11 @@ New rules on `../admin`:
   The rest were `and_call_original` spies and `not_to receive` expectations. The rule now needs the
   example to call the method it stubbed on the same object: 195 -> 4, the 4 real ones, e.g. a
   class method stubbed to return a list and then called, with the example asserting that list.
+- `Spec/UnexplainedInvalid` on `../app`: 67 findings, 48 real, 7 false, 12 debatable. All 7 false
+  ones test plain classes (a URL checker, an import record) that define their own `valid?` and
+  have no `errors` to check. A described class whose `valid?` the index finds is now skipped:
+  67 -> 58. Left as they are: examples that first assert the record is valid, then change one
+  attribute; they rule out a broken factory, but not a different validation firing.
 - `Rails/RouteActionMismatch` read all 558 routes and found no mismatches. The admin routes are in
   good shape.
 - On `../app`, `Rails/RouteActionMismatch` first reported 231 controllers no route reached. Its routes

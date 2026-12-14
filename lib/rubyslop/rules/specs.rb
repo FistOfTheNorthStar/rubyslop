@@ -332,7 +332,9 @@ module Rubyslop
 
       def check(file)
         offenses = []
-        each_example(file) do |example, _|
+        each_example(file) do |example, ancestors|
+          next if own_validity?(RSpecDSL.described_class(ancestors))
+
           assertion = nil
           explained = false
           AST.each_call(example.block) do |call|
@@ -352,6 +354,11 @@ module Rubyslop
       end
 
       private
+
+      # why: A plain class with its own `valid?` has no `errors` to check, so the advice can't be followed.
+      def own_validity?(described)
+        !described.nil? && index.method_lookup(index.resolve(described), :valid?) == :found
+      end
 
       def invalid_assertion?(call)
         return false unless AST.call_named?(call, *RSpecDSL::RUNNERS) && call.receiver.is_a?(Prism::CallNode)
