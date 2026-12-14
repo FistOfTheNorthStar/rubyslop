@@ -112,7 +112,7 @@ RSpec.describe "code rules" do
       found = offenses("Comments/NarratingComment", <<~RUBY)
         # FactoryBot
         config.include FactoryBot::Syntax::Methods
-        # Menuez-app returns 404 for archived users, so treat it as gone
+        # The users API returns 404 for archived users, so treat it as gone
         user = User.find(id)
         # Find the user by id. The API is slow,
         # so this is cached for a minute.

@@ -15,7 +15,7 @@ RSpec.describe "Comments/Unmarked" do
 
       # Handles user stuff
       class UserService
-        # why: Menuez-app returns 404 for archived users,
+        # why: The users API returns 404 for archived users,
         # so a missing user is not an error here.
         def find(id)
           # Find the user
@@ -37,7 +37,7 @@ RSpec.describe "Comments/Unmarked" do
       # frozen_string_literal: true
 
       class UserService
-        # why: Menuez-app returns 404 for archived users,
+        # why: The users API returns 404 for archived users,
         # so a missing user is not an error here.
         def find(id)
           User.find_by(id: id)

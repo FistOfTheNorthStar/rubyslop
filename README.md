@@ -75,7 +75,7 @@ rules:
    the block below it. Lines above the marker in the same block, such as a section label, still go:
    ```ruby
    # Jobs                                        <- removed
-   # why: Menuez-app returns 404 for archived users,
+   # why: The users API returns 404 for archived users,
    # so a missing user is not an error here.     <- kept with the marked line
    ```
    The marker names what a surviving comment is for, the reason behind the code, rather than giving
@@ -160,7 +160,7 @@ First pass on `../admin` (Rails 8.1, 574 files, 21.7k LOC; 0.9 s):
 - After the fixes: 163 findings. Of the 34 findings from the rules that fire least often (plus a
   sample of `Spec/StubsInternalCode`), every remaining one was a real issue or a deliberate opinion.
   Highlights:
-  - `menuez_client_spec` examples like "includes tenant in X-Tenant header" assert nothing:
+  - API client spec examples like "includes tenant in X-Tenant header" assert nothing:
     `stub_request` without `.with(headers:)` passes whether or not the header is sent.
   - `AppMetadataHelper` turns any API failure into `{}`.
   - The 89 `Spec/StubsInternalCode` findings (mostly `ApiRequest`) are exactly what
