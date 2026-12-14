@@ -488,20 +488,73 @@ module Rubyslop
       meta id: "Spec/StubsObjectUnderTest", severity: :error,
            summary: "Stubs the object under test"
 
+      PASS_THROUGH = %i[and_call_original and_wrap_original].freeze
+
       def check(file)
         subjects = RSpecDSL.named_subjects(file.ast)
         offenses = []
         AST.walk(file.ast) do |node, ancestors|
           setup = RSpecDSL.mock_setup(node) or next
-          next if setup.spy_assertion?
+          next if setup.spy_assertion? || node.name != :to || passes_through?(node)
 
-          label = subject_label(setup, RSpecDSL.described_class(ancestors), subjects) or next
-          offenses << offense(file, node, "Stubs #{label} (#{message_list(setup)}): the example then exercises the stub, not the code")
+          described = RSpecDSL.described_class(ancestors)
+          label = subject_label(setup, described, subjects) or next
+          scopes = scopes_for(ancestors) || [file.ast]
+          next unless scopes.any? { |scope| invoked_on_target?(scope, setup, kind(setup.target, described, subjects), described, subjects) }
+
+          offenses << offense(file, node, "Stubs #{label} (#{message_list(setup)}) and then calls it: the example " \
+                                          "exercises the stub, not the code")
         end
         offenses
       end
 
       private
+
+      def scopes_for(ancestors)
+        groups = RSpecDSL.enclosing_groups(ancestors)
+        example = ancestors.reverse.find { |node| RSpecDSL.example?(node) }
+        return groups.last && [groups.last] unless example
+
+        used = Set.new
+        AST.each_call(example) { |call| used << call.name if call.receiver.nil? }
+        used << :subject if used.include?(:is_expected)
+        [example, *groups.flat_map { |group| RSpecDSL.lets_of(group) }.select { |let| used.include?(let_name(let)) }]
+      end
+
+      def let_name(let)
+        AST.symbol_value(AST.args(let).first) || (let.name.to_s.start_with?("subject") ? :subject : nil)
+      end
+
+      def passes_through?(node)
+        RSpecDSL.matcher_chain(AST.args(node).first).any? { |call| PASS_THROUGH.include?(call.name) }
+      end
+
+      # why: Stubbing a sibling method (I/O, config, a collaborator call) while the method under test runs for real
+      # is ordinary isolation; only calling the stubbed method itself makes the example test the stub.
+      def invoked_on_target?(scope, setup, target_kind, described, subjects)
+        return true if setup.messages.empty?
+
+        any_instance = setup.kind.to_s.end_with?("any_instance_of")
+        AST.walk(scope) do |node, _|
+          next unless node.is_a?(Prism::CallNode) && setup.messages.include?(node.name)
+
+          receiver_kind = kind(node.receiver, described, subjects)
+          return true if receiver_kind == target_kind && !any_instance
+          return true if any_instance && %i[subject instance].include?(receiver_kind)
+        end
+        false
+      end
+
+      def kind(node, described, subjects)
+        if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments.nil? &&
+           (node.name == :subject || subjects.include?(node.name))
+          :subject
+        elsif AST.bare_call?(node, :described_class) || (described && AST.const_name(node) == described)
+          :described
+        elsif AST.call_named?(node, :new) && kind(node.receiver, described, subjects) == :described
+          :instance
+        end
+      end
 
       def subject_label(setup, described, subjects)
         target = setup.target

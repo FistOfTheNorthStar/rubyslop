@@ -326,7 +326,7 @@ RSpec.describe "spec rules" do
   end
 
   describe "Spec/StubsObjectUnderTest" do
-    it "flags stubs on the subject and the described class" do
+    it "flags a stub on the object under test when the example then calls the stubbed method" do
       found = spec_offenses("Spec/StubsObjectUnderTest", <<~RUBY)
         RSpec.describe Converter do
           subject(:converter) { described_class.new }
@@ -334,14 +334,45 @@ RSpec.describe "spec rules" do
             allow(converter).to receive(:rate).and_return(3)
             allow(described_class).to receive(:new).and_return(converter)
             allow_any_instance_of(Converter).to receive(:rate)
+            expect(described_class.new.rate).to eq 3
+            expect(converter.rate).to eq 3
           end
         end
       RUBY
       expect(found.map(&:message)).to eq [
-        "Stubs the subject (.rate): the example then exercises the stub, not the code",
-        "Stubs the described class (.new): the example then exercises the stub, not the code",
-        "Stubs every instance of the described class (.rate): the example then exercises the stub, not the code"
+        "Stubs the subject (.rate) and then calls it: the example exercises the stub, not the code",
+        "Stubs the described class (.new) and then calls it: the example exercises the stub, not the code",
+        "Stubs every instance of the described class (.rate) and then calls it: the example exercises the stub, not the code"
       ]
+    end
+
+    it "leaves stubbed siblings, pass-through stubs and negative expectations alone" do
+      found = spec_offenses("Spec/StubsObjectUnderTest", <<~RUBY)
+        RSpec.describe Converter do
+          subject(:converter) { described_class.new }
+          it "converts with the configured rate" do
+            allow(converter).to receive(:rate).and_return(3)
+            expect(converter.convert(2)).to eq 6
+          end
+          it "spies" do
+            allow(described_class).to receive(:new).and_call_original
+            described_class.new
+            expect(described_class).to have_received(:new)
+          end
+          it "skips the rate" do
+            expect(converter).not_to receive(:rate)
+            converter.rate
+          end
+          context "with a collaborator" do
+            let(:fresh) { described_class.new.rate }
+            it "builds a job" do
+              allow(described_class).to receive(:new).and_return(double)
+              Job.run
+            end
+          end
+        end
+      RUBY
+      expect(found).to eq []
     end
   end
 
