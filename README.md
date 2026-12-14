@@ -126,7 +126,7 @@ to the original.
 | `Spec/NeverRuns` | E | A file of examples under `spec/` whose name is not `*_spec.rb` (cross-file: ignored when `.rspec` sets a pattern); a shared group that nothing includes |
 | `Spec/UnexplainedInvalid` | W | An example that ends with `not_to be_valid` / `raise_error(RecordInvalid)` and never checks `errors`: it passes for any validation failure |
 | `Spec/AssertsStubbedValue` | E | `allow(x).to receive(:y).and_return(1)` then `expect(x.y).to eq 1`, also when the stub is set up in a `let`; `rate = double(value: 2)` then `expect(rate.value).to eq 2` |
-| `Spec/StubsObjectUnderTest` | E | `allow(subject)`, `allow(described_class)`, `allow_any_instance_of(described_class)` |
+| `Spec/StubsObjectUnderTest` | E | `allow(subject)`, `allow(described_class)`, `allow_any_instance_of(described_class)`, when the example (or a `let`/`subject` it uses) then calls the stubbed method on that object. Stubbing a sibling method, `and_call_original` and `not_to receive` are fine |
 | `Spec/StubsInternalCode` | W | Stubs/doubles of the project's own classes (cross-file); stub HTTP, time, randomness instead |
 | `Spec/TestsMechanics` | W | `receive(:private_method)` (cross-file), `instance_variable_get`, `assigns`, `send(:private)`, `.ordered` |
 | `Instructions/Shouting` | W | `IMPORTANT:`, `MUST`, `NEVER`, a sentence in capitals or `!!` in an instruction file (code spans and fences are skipped) |
@@ -181,6 +181,11 @@ New rules on `../admin`:
   also flagged the Sentry DSN, whose key is public by design, so Sentry DSNs are now exempt.
 - `Spec/UnexplainedInvalid` flagged a `not_to be_valid` that only checks setup, so it now fires only
   when invalidity is the last thing the example asserts.
+- `Spec/StubsObjectUnderTest` on `../app`: 195 findings, 4 real. Nearly all (about 155) stubbed a
+  sibling method, such as config, I/O or a collaborator, while the method under test ran for real.
+  The rest were `and_call_original` spies and `not_to receive` expectations. The rule now needs the
+  example to call the method it stubbed on the same object: 195 -> 4, the 4 real ones, e.g. a
+  class method stubbed to return a list and then called, with the example asserting that list.
 - `Rails/RouteActionMismatch` read all 558 routes and found no mismatches. The admin routes are in
   good shape.
 - On `../app`, `Rails/RouteActionMismatch` first reported 231 controllers no route reached. Its routes
