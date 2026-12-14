@@ -122,6 +122,68 @@ RSpec.describe "Rails/RouteActionMismatch" do
     end
   end
 
+  context "with Rails' default irregular plurals and acronyms" do
+    let(:routes) do
+      %(Rails.application.routes.draw do\n  resource :person, only: :show\n  resources :oauth_tokens, only: :index\nend\n)
+    end
+    let(:files) do
+      {
+        "app/controllers/people_controller.rb" => "class PeopleController < ApplicationController\n  def show = head(:ok)\nend\n",
+        "app/controllers/oauth_tokens_controller.rb" =>
+          "class OAuthTokensController < ApplicationController\n  def index = head(:ok)\nend\n",
+        "config/initializers/inflections.rb" =>
+          %(ActiveSupport::Inflector.inflections(:en) do |inflect|\n  inflect.acronym "OAuth"\nend\n),
+        "config/routes.rb" => routes
+      }
+    end
+
+    def check(path) = offenses("Rails/RouteActionMismatch", files.fetch(path), path:, others: controllers.merge(files).except(path))
+
+    it "finds the controllers the routes name" do
+      expect(check("config/routes.rb")).to be_empty
+    end
+
+    it "sees that the acronym controller is routed" do
+      expect(check("app/controllers/oauth_tokens_controller.rb")).to be_empty
+    end
+  end
+
+  context "with resource options" do
+    def check_routes(routes, extra = {})
+      files = controllers.merge(extra)
+      offenses("Rails/RouteActionMismatch", routes, path: "config/routes.rb", others: files)
+    end
+
+    it "does not guess the actions when only: is not a literal" do
+      routes = %(Rails.application.routes.draw do\n  resources :photos, only: ACTIONS\n  resources :legacy, except: SKIPPED\nend\n)
+      expect(check_routes(routes)).to be_empty
+    end
+
+    it "still checks the actions a literal only: lists" do
+      routes = %(Rails.application.routes.draw do\n  resources :photos, only: %i[index create]\nend\n)
+      expect(check_routes(routes).map(&:message))
+        .to eq ["`resources :photos` routes create to PhotosController, which doesn't define it; list the real actions with `only:`"]
+    end
+
+    it "applies module: to the resources nested inside" do
+      parts = { "app/controllers/admin/parts_controller.rb" =>
+                  "module Admin\n  class PartsController < ApplicationController\n    def index = head(:ok)\n  end\nend\n" }
+      routes = <<~ROUTES
+        Rails.application.routes.draw do
+          resources :users, only: :show, module: :admin do
+            resources :parts, only: :index
+            get :stats, on: :collection
+          end
+          resources :photos, only: :index do
+            resources :parts, only: :index
+          end
+        end
+      ROUTES
+      expect(check_routes(routes, parts).map { |offense| [offense.line, offense.message] })
+        .to eq [[7, "`resources :parts` routes to PartsController, which doesn't exist"]]
+    end
+  end
+
   context "when some routes can't be read statically" do
     let(:routes) { %(Rails.application.routes.draw do\n  ROUTES.each { |name| resources name }\n  get "legacy", to: "legacy#index"\nend\n) }
 

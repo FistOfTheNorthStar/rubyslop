@@ -12,9 +12,10 @@ module Rubyslop
                 "**/{CLAUDE,CLAUDE.local,AGENTS}.md", ".claude/{CLAUDE,CLAUDE.local}.md",
                 ".claude/{rules,skills,agents,commands}/**/*.md"].freeze
 
-    def initialize(root:, targets: [], only: nil, config: nil)
+    def initialize(root:, targets: [], changed_paths: [], only: nil, config: nil)
       @root = File.expand_path(root)
-      @targets = targets.map { |target| relative(target) }
+      @required = targets.map { |target| relative(target) }.compact
+      @targets = @required + changed_paths
       @only = only
       @config = config || Config.load(@root)
     end
@@ -22,6 +23,7 @@ module Rubyslop
     def run
       errors = []
       files = discover
+      reject_unmatched_targets(files)
       index = Index.new
       files.each { |file| index_file(index, file, errors) }
       project = Project.new(root: @root, config: @config, index:)
@@ -66,7 +68,17 @@ module Rubyslop
       return false if file.parse_errors.any?
       return true if @targets.empty?
 
-      @targets.any? { |target| file.relative_path == target || file.relative_path.start_with?("#{target}/") }
+      @targets.any? { |target| under?(file, target) }
+    end
+
+    def under?(file, target) = file.relative_path == target || file.relative_path.start_with?("#{target}/")
+
+    def reject_unmatched_targets(files)
+      unmatched = @required.reject { |target| files.any? { |file| under?(file, target) } }
+      return if unmatched.empty?
+
+      raise Error, "no files to check under #{unmatched.join(", ")} (paths are relative to the root #{@root}; " \
+                   "excluded paths are not checked)"
     end
 
     def check_file(file, rules, errors)
@@ -94,7 +106,11 @@ module Rubyslop
     def rule_class(id) = RULES.find { |rule| rule.id == id }
 
     def relative(target)
-      File.expand_path(target, @root).delete_prefix("#{@root}/").delete_suffix("/")
+      path = File.expand_path(target, @root)
+      return if path == @root
+      raise Error, "#{target} is outside the root #{@root}" unless path.start_with?("#{@root}/")
+
+      path.delete_prefix("#{@root}/")
     end
   end
 end

@@ -5,7 +5,7 @@ module Rubyslop
     class HardcodedSecret < Rule
       meta id: "Security/HardcodedSecret", severity: :error, summary: "Credential written into the source"
 
-      USERINFO = %r{\b[a-z][a-z0-9+.-]*://(?<user>[^\s/:@"']+)(?::(?<password>[^\s/@"']*))?@(?<host>[^\s/:"'?#]+)}i
+      USERINFO = %r{\b[a-z][a-z0-9+.-]*://(?<user>[^\s/:@"']*)(?::(?<password>[^\s/@"']*))?@(?<host>[^\s/:"'?#]+)}i
       QUERY = /[?&](?<key>access_token|api_key|apikey|auth_token|private_token|token|client_secret|secret|password)=(?<value>[^&\s#"']+)/i
       KNOWN = {
         "GitLab token" => /(?<![A-Za-z0-9])gl(?:pat|dt|ptt|rt|oas|cbt|imt|ft)-[0-9A-Za-z_-]{16,}/,

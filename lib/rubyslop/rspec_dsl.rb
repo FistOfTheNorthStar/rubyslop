@@ -5,9 +5,12 @@ module Rubyslop
     GROUPS = %i[describe context feature example_group shared_examples shared_examples_for shared_context].freeze
     EXAMPLES = %i[it specify example scenario its].freeze
     HOOKS = %i[before prepend_before append_before].freeze
+    TEARDOWN_HOOKS = %i[after prepend_after append_after around].freeze
     LETS = %i[let let! subject subject!].freeze
     EXPECTATION_TARGETS = %i[expect is_expected are_expected expect_any_instance_of].freeze
     BUILTIN_EXPECTATIONS = %i[expect is_expected are_expected expect_any_instance_of should should_not].freeze
+    RECEIVER_EXPECTATIONS = %i[should should_not should_receive should_not_receive expects].freeze
+    PASS_THROUGH = %i[and_call_original and_wrap_original].freeze
     RUNNERS = %i[to not_to to_not].freeze
     MOCK_TARGETS = %i[allow expect allow_any_instance_of expect_any_instance_of].freeze
     RECEIVE_MATCHERS = %i[receive receive_messages receive_message_chain have_received].freeze
@@ -39,6 +42,12 @@ module Rubyslop
         (BUILTIN_EXPECTATIONS.include?(call.name) || call.name.start_with?("assert", "refute"))
     end
 
+    def receiver_expectation?(call) = !call.receiver.nil? && RECEIVER_EXPECTATIONS.include?(call.name)
+
+    def passes_through?(runner)
+      matcher_chain(AST.args(runner).first).any? { |call| PASS_THROUGH.include?(call.name) }
+    end
+
     def described_class(ancestors)
       ancestors.reverse_each do |node|
         next unless group?(node)
@@ -53,8 +62,8 @@ module Rubyslop
       ancestors.select { |node| group?(node) }
     end
 
-    def hooks_of(group)
-      AST.block_body(group).select { |node| AST.bare_call?(node, *HOOKS) && node.block }
+    def hooks_of(group, kinds = HOOKS)
+      AST.block_body(group).select { |node| AST.bare_call?(node, *kinds) && node.block }
     end
 
     def let?(node) = AST.bare_call?(node, *LETS) && node.block.is_a?(Prism::BlockNode)

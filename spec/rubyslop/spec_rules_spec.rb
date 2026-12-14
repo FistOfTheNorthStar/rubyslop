@@ -70,6 +70,46 @@ RSpec.describe "spec rules" do
     end
   end
 
+  describe "Spec/CannotFail, assertions outside the example or in another syntax" do
+    it "accepts an expectation set in a hook of an enclosing group" do
+      found = spec_offenses("Spec/CannotFail", <<~RUBY)
+        RSpec.describe Converter do
+          before { expect(Rate).to receive(:current).and_return(2) }
+          context "with a rate" do
+            after { expect(Rate.count).to eq 1 }
+            it("converts") { subject.convert(1) }
+          end
+          it("converts again") { subject.convert(2) }
+        end
+      RUBY
+      expect(found).to eq []
+    end
+
+    it "still flags an example whose hooks assert nothing" do
+      found = spec_offenses("Spec/CannotFail", <<~RUBY)
+        RSpec.describe Converter do
+          before { allow(Rate).to receive(:current).and_return(2) }
+          it("converts") { subject.convert(1) }
+        end
+      RUBY
+      expect(lines_of(found)).to eq [3]
+    end
+
+    it "accepts the should syntax and Mocha expectations" do
+      found = spec_offenses("Spec/CannotFail", <<~RUBY)
+        RSpec.describe Converter do
+          it("converts") { subject.convert(1).should eq(2) }
+          it("is not zero") { subject.convert(1).should_not eq(0) }
+          it "asks for the rate" do
+            Rate.expects(:current).once
+            subject.convert(1)
+          end
+        end
+      RUBY
+      expect(found).to eq []
+    end
+  end
+
   describe "Spec/CannotFail, assertions that only look real" do
     it "flags an expect without a matcher, any-error checks, literals and sizes that are never negative" do
       found = spec_offenses("Spec/CannotFail", <<~RUBY)
@@ -312,6 +352,20 @@ RSpec.describe "spec rules" do
       ]
     end
 
+    it "accepts asserting a method whose stub calls the original" do
+      found = spec_offenses("Spec/AssertsStubbedValue", <<~RUBY)
+        RSpec.describe Converter do
+          it "counts the calls" do
+            allow(Rate).to receive(:current).and_call_original
+            allow(Rate).to receive(:latest).and_wrap_original { |original| original.call }
+            expect(Rate.current).to eq 2
+            expect(Rate.latest).to eq 2
+          end
+        end
+      RUBY
+      expect(found).to eq []
+    end
+
     it "accepts stubs that the code under test consumes" do
       found = spec_offenses("Spec/AssertsStubbedValue", <<~RUBY)
         RSpec.describe Converter do
@@ -433,6 +487,30 @@ RSpec.describe "spec rules" do
         end
       RUBY
       expect(lines_of(found)).to eq [3, 4, 5, 6]
+    end
+
+    it "flags a private method expected on an instance held in a let" do
+      found = spec_offenses("Spec/TestsMechanics", <<~RUBY)
+        RSpec.describe Converter do
+          let(:converter) { described_class.new }
+          it { expect(converter).to receive(:rate) }
+        end
+      RUBY
+      expect(lines_of(found)).to eq [3]
+    end
+
+    it "leaves a collaborator alone when another class has a private method of that name" do
+      found = spec_offenses("Spec/TestsMechanics", <<~RUBY, path: "spec/models/rate_spec.rb")
+        RSpec.describe Rate do
+          it "asks for the rate" do
+            source = Object.new
+            expect(source).to receive(:rate)
+            expect(Net::HTTP).to receive(:rate)
+            described_class.refresh(source)
+          end
+        end
+      RUBY
+      expect(found).to eq []
     end
 
     it "accepts expectations on public methods" do

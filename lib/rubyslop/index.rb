@@ -88,9 +88,10 @@ module Rubyslop
 
     def project_constant?(name, nesting = nil) = !resolve(name, nesting).nil?
 
-    def private_method?(owner, method_name)
+    def private_method?(owner, method_name, anywhere: true)
       full = resolve(owner)
       return @classes[full][method_name] == :private if full && @classes[full].key?(method_name)
+      return false unless anywhere
 
       visibilities = visibilities_of(method_name)
       !visibilities.empty? && visibilities.all?(:private)
@@ -249,7 +250,7 @@ module Rubyslop
         direct = false
         calls = Set.new
         AST.each_call(node) do |call|
-          direct ||= RSpecDSL.builtin_expectation?(call)
+          direct ||= RSpecDSL.builtin_expectation?(call) || RSpecDSL.receiver_expectation?(call)
           calls << call.name if call.receiver.nil?
         end
         previous_direct, previous_calls = @spec_helpers[node.name]

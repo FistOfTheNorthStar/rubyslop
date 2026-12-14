@@ -22,12 +22,11 @@ module Rubyslop
         targets = []
       end
       changed = changed_lines(root, options[:changed]) if options[:changed]
-      targets += changed.keys if changed
-      return report_nothing_changed if changed && targets.empty?
+      return report_nothing_changed if changed && changed.empty? && targets.empty?
 
       config = Config.load(File.expand_path(root))
       formatter = Formatters.for(options[:format])
-      result = Runner.new(root:, targets:, only: options[:only], config:).run
+      result = Runner.new(root:, targets:, changed_paths: changed&.keys || [], only: options[:only], config:).run
       result = only_changed_lines(result, changed) if changed && !options[:all_lines]
       result = fix(result) if options[:fix]
       formatter.render(result, @out)
@@ -74,12 +73,14 @@ module Rubyslop
     end
 
     def changed_lines(root, ref)
-      diff, status = Open3.capture2("git", "-C", root, "diff", "-U0", "--no-color", "--no-ext-diff",
-                                    "--relative", "--diff-filter=d", "--merge-base", ref)
+      # why: diff.noprefix, diff.mnemonicPrefix and core.quotePath change the "+++ b/path" lines parse_hunks reads.
+      diff, status = Open3.capture2("git", "-C", root, "-c", "core.quotePath=false", "diff", "-U0", "--no-color",
+                                    "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--relative",
+                                    "--diff-filter=d", "--merge-base", ref)
       raise Error, "git diff against the merge base with #{ref} failed" unless status.success?
 
       changed = parse_hunks(diff)
-      untracked, = Open3.capture2("git", "-C", root, "ls-files", "--others", "--exclude-standard")
+      untracked, = Open3.capture2("git", "-C", root, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")
       untracked.lines.map(&:strip).each { |path| changed[path] = nil }
       changed.select { |path, _| ruby_path?(path) }
     end

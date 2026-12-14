@@ -16,9 +16,21 @@ module Rubyslop
       def message_list(setup) = setup.messages.map { |message| ".#{message}" }.join(", ")
 
       def expectation_call?(call)
-        call.receiver.nil? &&
-          (RSpecDSL.builtin_expectation?(call) || call.name.start_with?("expect_") ||
-           index.expectation_helpers.include?(call.name))
+        return RSpecDSL.receiver_expectation?(call) unless call.receiver.nil?
+
+        RSpecDSL.builtin_expectation?(call) || call.name.start_with?("expect_") ||
+          index.expectation_helpers.include?(call.name)
+      end
+
+      def target_kind(node, described, subjects)
+        if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments.nil? &&
+           (node.name == :subject || subjects.include?(node.name))
+          :subject
+        elsif AST.bare_call?(node, :described_class) || (described && AST.const_name(node) == described)
+          :described
+        elsif AST.call_named?(node, :new) && target_kind(node.receiver, described, subjects) == :described
+          :instance
+        end
       end
     end
 
@@ -45,11 +57,11 @@ module Rubyslop
 
       def check(file)
         offenses = []
-        each_example(file) do |example, _|
+        each_example(file) do |example, ancestors|
           verdicts = verdicts_for(example)
           dangling = verdicts.select { |kind, _| kind == :dangling }
           dangling.each { |_, node| offenses << offense(file, node, DANGLING) }
-          next if dangling.any? || verdicts.any? { |kind, _| kind == :strong }
+          next if dangling.any? || strong?(verdicts) || hook_asserts?(ancestors)
 
           offenses << offense(file, example, message(verdicts))
         end
@@ -57,6 +69,15 @@ module Rubyslop
       end
 
       private
+
+      def strong?(verdicts) = verdicts.any? { |kind, _| kind == :strong }
+
+      def hook_asserts?(ancestors)
+        kinds = RSpecDSL::HOOKS + RSpecDSL::TEARDOWN_HOOKS
+        RSpecDSL.enclosing_groups(ancestors).any? do |group|
+          RSpecDSL.hooks_of(group, kinds).any? { |hook| strong?(verdicts_for(hook)) }
+        end
+      end
 
       def verdicts_for(example)
         verdicts = []
@@ -426,7 +447,7 @@ module Rubyslop
         stubs = []
         AST.walk(node) do |child, _|
           setup = RSpecDSL.mock_setup(child) or next
-          next if setup.spy_assertion? || setup.target.nil?
+          next if setup.spy_assertion? || setup.target.nil? || RSpecDSL.passes_through?(child)
 
           stubs << Stub.new(receiver: AST.source(setup.target), messages: setup.messages, kind: setup.kind,
                             line: child.location.start_line)
@@ -495,19 +516,17 @@ module Rubyslop
       meta id: "Spec/StubsObjectUnderTest", severity: :error,
            summary: "Stubs the object under test"
 
-      PASS_THROUGH = %i[and_call_original and_wrap_original].freeze
-
       def check(file)
         subjects = RSpecDSL.named_subjects(file.ast)
         offenses = []
         AST.walk(file.ast) do |node, ancestors|
           setup = RSpecDSL.mock_setup(node) or next
-          next if setup.spy_assertion? || node.name != :to || passes_through?(node)
+          next if setup.spy_assertion? || node.name != :to || RSpecDSL.passes_through?(node)
 
           described = RSpecDSL.described_class(ancestors)
           label = subject_label(setup, described, subjects) or next
           scopes = scopes_for(ancestors) || [file.ast]
-          next unless scopes.any? { |scope| invoked_on_target?(scope, setup, kind(setup.target, described, subjects), described, subjects) }
+          next unless scopes.any? { |scope| invoked_on_target?(scope, setup, target_kind(setup.target, described, subjects), described, subjects) }
 
           offenses << offense(file, node, "Stubs #{label} (#{message_list(setup)}) and then calls it: the example " \
                                           "exercises the stub, not the code")
@@ -532,10 +551,6 @@ module Rubyslop
         AST.symbol_value(AST.args(let).first) || (let.name.to_s.start_with?("subject") ? :subject : nil)
       end
 
-      def passes_through?(node)
-        RSpecDSL.matcher_chain(AST.args(node).first).any? { |call| PASS_THROUGH.include?(call.name) }
-      end
-
       # why: Stubbing a sibling method (I/O, config, a collaborator call) while the method under test runs for real
       # is ordinary isolation; only calling the stubbed method itself makes the example test the stub.
       def invoked_on_target?(scope, setup, target_kind, described, subjects)
@@ -545,22 +560,11 @@ module Rubyslop
         AST.walk(scope) do |node, _|
           next unless node.is_a?(Prism::CallNode) && setup.messages.include?(node.name)
 
-          receiver_kind = kind(node.receiver, described, subjects)
+          receiver_kind = target_kind(node.receiver, described, subjects)
           return true if receiver_kind == target_kind && !any_instance
           return true if any_instance && %i[subject instance].include?(receiver_kind)
         end
         false
-      end
-
-      def kind(node, described, subjects)
-        if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments.nil? &&
-           (node.name == :subject || subjects.include?(node.name))
-          :subject
-        elsif AST.bare_call?(node, :described_class) || (described && AST.const_name(node) == described)
-          :described
-        elsif AST.call_named?(node, :new) && kind(node.receiver, described, subjects) == :described
-          :instance
-        end
       end
 
       def subject_label(setup, described, subjects)
@@ -631,6 +635,7 @@ module Rubyslop
            summary: "Asserts implementation details instead of behaviour"
 
       def check(file)
+        @subjects = RSpecDSL.named_subjects(file.ast)
         offenses = []
         AST.walk(file.ast) do |node, ancestors|
           next unless node.is_a?(Prism::CallNode)
@@ -660,13 +665,21 @@ module Rubyslop
       def mock_message(node, setup, described)
         return unless setup.kind.to_s.start_with?("expect")
 
-        owner = AST.const_name(setup.target) || described
-        private_messages = setup.messages.select { |message| index.private_method?(owner, message) }
+        private_messages = setup.messages.select { |message| private_message?(setup.target, message, described) }
         if private_messages.any?
           "Expects a call to private #{private_messages.map { |m| "`#{m}`" }.join(', ')}; assert the outcome instead"
         elsif RSpecDSL.matcher_chain(AST.args(node).first).any? { |call| call.name == :ordered }
           "Asserts call order with `.ordered`; assert the resulting state instead"
         end
+      end
+
+      # why: A method with the same name being private somewhere in the project says nothing about a collaborator,
+      # so that guess is kept for the object under test, whose method may live in a superclass or concern.
+      def private_message?(target, message, described)
+        constant = AST.const_name(target)
+        return index.private_method?(constant, message, anywhere: false) if constant
+
+        index.private_method?(described, message, anywhere: !target_kind(target, described, @subjects).nil?)
       end
     end
   end

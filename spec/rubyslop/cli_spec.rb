@@ -62,6 +62,28 @@ RSpec.describe Rubyslop::CLI do
     expect(run_cli("--only", "Comments/Unmarked", @root).first).to eq 0
   end
 
+  it "checks only the given paths, relative to the root" do
+    write("app/jobs/job.rb", "x = y rescue nil\n")
+    _, out, = run_cli("-r", @root, "app/jobs")
+    expect(out.lines.grep(/SwallowedException/).map { |line| line[/\A[^:]+:\d+/] }).to eq ["app/jobs/job.rb:1"]
+  end
+
+  it "refuses a path that matches no checked file instead of passing on nothing" do
+    expect(run_cli("-r", @root, "app/modles")).to eq [2, "", "rubyslop: no files to check under app/modles " \
+                                                             "(paths are relative to the root #{@root}; " \
+                                                             "excluded paths are not checked)\n"]
+    expect(run_cli("-r", @root, "vendor").first).to eq 2
+  end
+
+  it "refuses a path outside the root" do
+    code, _, err = run_cli("-r", File.join(@root, "app"), "../vendor")
+    expect([code, err]).to eq [2, "rubyslop: ../vendor is outside the root #{File.join(@root, "app")}\n"]
+  end
+
+  it "treats the root itself as a path to mean everything" do
+    expect(run_cli("-r", @root, @root)[1]).to include("app/models/thing.rb:2:")
+  end
+
   it "emits JSON" do
     _, out, = run_cli("-f", "json", @root)
     expect(JSON.parse(out).fetch("summary")).to eq("Errors/SwallowedException" => 1)
@@ -107,6 +129,29 @@ RSpec.describe Rubyslop::CLI do
       expect(out.lines.grep(/SwallowedException/).map { |line| line[/\A[^:]+:\d+/] })
         .to eq ["app/models/fresh.rb:1", "app/models/old.rb:3"]
       expect(run_cli("-r", @root, "--changed", "main", "--all-lines")[1]).to include("app/models/old.rb:2")
+    end
+
+    %w[diff.noprefix diff.mnemonicPrefix].each do |setting|
+      it "finds the changed files when #{setting} is set" do
+        git("config", setting, "true")
+        write("app/models/old.rb", "class Old\n  def a = x rescue nil\n  def b = y rescue nil\nend\n")
+        code, out, = run_cli("-r", @root, "--changed", "main")
+        expect([code, out]).to match [1, a_string_including("app/models/old.rb:3")]
+      end
+    end
+
+    it "reports an offense whose construct was changed below its first line" do
+      write("spec/models/old_spec.rb", "RSpec.describe Old do\n  it 'adds' do\n    expect(Old.new.b).to eq(1)\n  end\nend\n")
+      git("add", "-A")
+      git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "spec")
+      write("spec/models/old_spec.rb", "RSpec.describe Old do\n  it 'adds' do\n    Old.new.b\n  end\nend\n")
+      code, out, = run_cli("-r", @root, "--changed", "HEAD", "--only", "Spec/CannotFail")
+      expect([code, out]).to match [1, a_string_including("spec/models/old_spec.rb:2")]
+    end
+
+    it "passes when the changed files are all excluded" do
+      write("vendor/bundle/gem.rb", "x = y rescue nil\nz = 1\n")
+      expect(run_cli("-r", @root, "--changed", "main").first).to eq 0
     end
   end
 end

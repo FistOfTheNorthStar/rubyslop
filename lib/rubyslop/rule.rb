@@ -46,7 +46,7 @@ module Rubyslop
         path: file.relative_path,
         line: location.start_line,
         column: location.start_column + 1,
-        end_line:,
+        end_line: end_line || (location.end_line if location.respond_to?(:end_line)),
         correction:
       )
     end

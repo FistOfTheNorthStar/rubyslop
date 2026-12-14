@@ -6,7 +6,7 @@ module Rubyslop
       meta id: "Placeholder/Value", severity: :warning, summary: "Placeholder value in shipped code"
 
       PATTERNS = {
-        /\A(?:your|my)[_\- ]?(?:api[_\- ]?)?(?:key|token|secret|password|domain|email|url|app|bucket|account)(?![a-z0-9])/i =>
+        /\A(?:your|my)[_\- ]?(?:api[_\- ]?)?(?:key|token|secret|password|domain|email|url|app|bucket|account)(?![a-z0-9]|\s+\w)/i =>
           "credential/config placeholder",
         /(?<![a-z0-9])(?:api[_\- ]?key|token|secret|password)[_\- ]?here(?![a-z0-9])/i => "credential placeholder",
         /\A(?:changeme|change[_\- ]me|replace[_\- ]?me|tbd|xxx+|placeholder|dummy|lorem ipsum.*)\z/i => "placeholder string",

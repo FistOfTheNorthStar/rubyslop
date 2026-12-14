@@ -10,16 +10,28 @@ module Rubyslop
     PASSTHROUGH = %i[constraints defaults authenticate authenticated unauthenticated devise_scope as_json].freeze
     IGNORED = %i[mount require direct resolve draw_routes].freeze
     UNCOUNTABLE = %w[equipment information rice money species series fish sheep jeans police].freeze
+    # why: These mirror ActiveSupport's frozen English defaults, in the order Rails tries them (last defined first).
+    IRREGULAR = { "zombie" => "zombies", "move" => "moves", "sex" => "sexes", "child" => "children", "man" => "men",
+                  "person" => "people" }.freeze
+    PLURALS = [
+      [/(quiz)\z/, '\1zes'], [/\A(oxen)\z/, '\1'], [/\A(ox)\z/, '\1en'], [/\A(m|l)ice\z/, '\1ice'],
+      [/\A(m|l)ouse\z/, '\1ice'], [/(matr|vert|ind)(?:ix|ex)\z/, '\1ices'], [/(x|ch|ss|sh)\z/, '\1es'],
+      [/([^aeiouy]|qu)y\z/, '\1ies'], [/(hive)\z/, '\1s'], [/(?:([^f])fe|([lr])f)\z/, '\1\2ves'], [/sis\z/, "ses"],
+      [/([ti])a\z/, '\1a'], [/([ti])um\z/, '\1a'], [/(buffal|tomat)o\z/, '\1oes'], [/(bu)s\z/, '\1ses'],
+      [/(alias|status)\z/, '\1es'], [/(octop|vir)i\z/, '\1i'], [/(octop|vir)us\z/, '\1i'],
+      [/\A(ax|test)is\z/, '\1es'], [/s\z/, "s"], [/\z/, "s"]
+    ].freeze
 
     Context = Data.define(:modules, :controller, :resource)
 
-    attr_reader :routes, :external_controllers
+    attr_reader :routes, :external_controllers, :acronyms
 
     def initialize(files, api_only: false, inflections: nil)
       @files = files
       @api_only = api_only
       @uncountable = Set.new(UNCOUNTABLE)
       @irregular = {}
+      @acronyms = {}
       read_inflections(inflections) if inflections
       @routes = []
       @external_controllers = Set.new
@@ -124,7 +136,7 @@ module Rubyslop
         base = keyword(call, :controller) || (plural ? name.to_s : pluralize(name.to_s))
         controller = [*context.modules, *keyword(call, :module), base].join("/")
         default_actions(call, plural).each { |action| add(controller, action, call, file, "#{call.name} :#{name}") }
-        inner = context.with(controller: nil, resource: controller)
+        inner = context.with(modules: [*context.modules, *keyword(call, :module)], controller: nil, resource: controller)
         use_concerns(Array(keyword(call, :concerns)), inner, file)
         evaluate_body(block(call), inner, file)
       end
@@ -135,9 +147,16 @@ module Rubyslop
       actions -= %w[new edit] if @api_only
       only = keyword(call, :only)
       except = keyword(call, :except)
+      return [] if computed?(call, :only, only) || computed?(call, :except, except)
+
       actions &= Array(only).map(&:to_s) unless only.nil?
       actions -= Array(except).map(&:to_s) unless except.nil?
       actions
+    end
+
+    def computed?(call, key, value)
+      node = keyword_node(call, key)
+      !node.nil? && !node.is_a?(Prism::NilNode) && (value.nil? || Array(value).any?(&:nil?))
     end
 
     def define_concern(call)
@@ -265,6 +284,7 @@ module Rubyslop
         case call.name
         when :uncountable then @uncountable.merge(words)
         when :irregular then @irregular[words[0]] = words[1] if words.size == 2
+        when :acronym then words.each { |word| @acronyms[word.downcase] = word }
         end
       end
     end
@@ -280,15 +300,11 @@ module Rubyslop
     def pluralize(word)
       return word if @uncountable.include?(word)
 
-      singular, plural = @irregular.find { |from, _| word.end_with?(from) }
-      return "#{word.delete_suffix(singular)}#{plural}" if singular
+      singular, plural = [*@irregular, *IRREGULAR].find { |from, to| word.end_with?(from, to) }
+      return "#{word.delete_suffix(plural).delete_suffix(singular)}#{plural}" if singular
 
-      case word
-      when /(alias|status|x|ch|ss|sh)\z/ then "#{word}es"
-      when /s\z/ then word
-      when /([^aeiouy]|qu)y\z/ then "#{word[0..-2]}ies"
-      else "#{word}s"
-      end
+      pattern, replacement = PLURALS.find { |rule, _| word.match?(rule) }
+      word.sub(pattern, replacement)
     end
   end
 end
