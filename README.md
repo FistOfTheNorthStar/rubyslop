@@ -105,7 +105,7 @@ to the original.
 
 | Rule | Sev | Flags |
 |---|---|---|
-| `Errors/SwallowedException` | E | `rescue => e` / `rescue nil` whose body only logs or returns a blank value (a `rubocop:disable Style/RescueModifier`-style comment counts as acknowledged) |
+| `Errors/SwallowedException` | E | `rescue => e` / `rescue nil` whose body only logs or returns a blank value (a `rubocop:disable Style/RescueModifier`-style comment counts as acknowledged). Specs, a modifier whose result is tested on the spot (`return x if (y rescue false)`), and cleanup inside a handler that reports, retries or re-raises are left alone |
 | `Security/HardcodedSecret` | E | Credentials in URLs (`https://user:token@host`, Gemfile git sources too), `?api_key=` values, GitLab/GitHub/Slack/Stripe/AWS token formats, private keys. The message never repeats the secret |
 | `Comments/Unmarked` | W | Any comment not marked `# why:` and not a machine instruction (fixable) |
 | `Comments/NarratingComment` | W | `# Find the user by id` above `user = User.find(id)` |
@@ -233,6 +233,13 @@ instruction files of eight projects):
   branching on it. Constants now count only for `new` and query methods, and `nil?` counts only
   inside a condition. The same fix removed that false positive from `Ruby/PointlessSafeNavigation`.
   What remains is real: `x = list.flat_map { }.compact` followed by `x&.map!`.
+- `Errors/SwallowedException` on `../app`: 72 findings, 12 real, 34 false, 26 debatable (11 of those
+  in migrations that already ran). The false ones: 16 in specs, which raise on purpose; modifiers
+  whose result is tested right away (`return code if (JSON.parse(code) rescue false)`,
+  `(File.ctime(f) rescue 0) == 0`); and cleanup such as `Process.kill(pid) rescue nil` inside a
+  handler that already reports to Sentry. Those are now left alone: 72 -> 50, no real one lost.
+  Not exempted, though suggested: `x = JSON.parse(raw) rescue nil` with a nil check later. The
+  rule's answer there is still to rescue `JSON::ParserError`.
 - `Instructions/*`, first run: 3 findings, 1 false: `EN, NL, FR, DE, …` read as a shouted
   sentence, so a run of capitals now has to be separated by spaces alone. The other two stand:
   a 1419-line `CLAUDE.md`, and one that names no command to check the work.

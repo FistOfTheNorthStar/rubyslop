@@ -57,6 +57,42 @@ RSpec.describe "code rules" do
       RUBY
       expect(found).to eq []
     end
+
+    it "leaves modifiers tested on the spot, cleanup in a reporting handler and specs alone" do
+      found = offenses("Errors/SwallowedException", <<~RUBY)
+        def fix(code, raw, path, queue)
+          return code if (JSON.parse(code) rescue false)
+          next if (File.ctime(path) rescue 0) == 0
+          while (item = queue.pop(true) rescue nil)
+            handle(item)
+          end
+        end
+        def stop(pid)
+          Timeout.timeout(5) { Process.wait(pid) }
+        rescue Timeout::Error
+          Sentry.capture_message("timeout")
+          Process.kill("-TERM", pid) rescue nil
+          nil
+        end
+      RUBY
+      in_spec = offenses("Errors/SwallowedException", "it { expect { run rescue nil }.to change(Job, :count) }\n",
+                         path: "spec/jobs/run_spec.rb")
+      expect(found + in_spec).to eq []
+    end
+
+    it "still flags a silent rescue after a clause that re-raises, and a modifier used as a value" do
+      found = offenses("Errors/SwallowedException", <<~RUBY)
+        def move(entry)
+          FileUtils.mv(entry.tmp, entry.path) rescue nil
+          entry.save!
+        rescue ArgumentError
+          raise
+        rescue => e
+          nil
+        end
+      RUBY
+      expect(lines_of(found)).to eq [2, 6]
+    end
   end
 
   describe "Comments/NarratingComment" do
